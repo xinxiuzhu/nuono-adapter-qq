@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["crates/qq-sdk"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+dbg_macro = "warn"
+todo = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+[package]
+name = "nuono-adapter-qq"
+version = "0.1.0"
+edition = "2024"
+authors = ["Nuono Team"]
+rust-version = "1.100.0"
+license = "Apache-2.0"
+description = "QQ 官方机器人协议适配器，为 Nuono 提供 WebSocket Gateway、HTTPS Webhook、扫码绑定、富媒体与流式回复能力"
+repository = "https://github.com/xinxiuzhu/nuono-adapter-qq"
+publish = false
+
+[package.metadata.nuono]
+kind = "adapter"
+id = "qq_official"
+name = "QQ 官方机器人"
+
+[lints]
+workspace = true
+
+[dependencies]
+nuono-adapter = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+nuono-app = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+nuono-error = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+nuono-qq-sdk = { path = "crates/qq-sdk" }
+tokio = { version = "1.36", default-features = false, features = ["rt", "sync", "time", "macros"] }
+serde_json = "1.0"
+async-trait = "0.1"
+tracing = "0.1"
+urlencoding = "2"
+sha2 = "0.11"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.23"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+rand = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1.36", default-features = false, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
+md-5 = "0.11"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+incremental = true
+panic = "unwind"
+strip = "debuginfo"
