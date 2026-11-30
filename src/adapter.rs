@@ -186,11 +186,42 @@ impl QqAdapter {
         };
 
         let content = Self::string(data, "content").unwrap_or_default();
-        let mut segments = Vec::new();
-        if !content.is_empty() {
-            segments.push(UnifiedSegment::Text {
-                text: content.clone(),
-            });
+        let self_id = self.current_self_id();
+        let self_id_text = (self_id != 0).then(|| self_id.to_string());
+        let mut segments = parse_content_segments(&content);
+        // 将正文里用数字 self_id 表达的 @机器人 统一归并到 app_id，确保与领域事件里的 bot.account_id 一致。
+        if !self.app_id.is_empty()
+            && let Some(numeric_self_id) = self_id_text.as_deref()
+        {
+            for segment in &mut segments {
+                if let UnifiedSegment::AtUser { user_id } = segment
+                    && user_id == numeric_self_id
+                {
+                    *user_id = self.app_id.clone();
+                }
+            }
+        }
+        // QQ 官方群 @ 机器人事件（GROUP_AT_MESSAGE_CREATE）通常会提前剥离正文里的 @机器人，
+        // 若段列表中未显式包含指向当前机器人的 AtUser，则在队首补齐，供触发器、Agent 与日志统一识别。
+        if event_type == EVENT_GROUP_AT_MESSAGE_CREATE {
+            let bot_mention_id = if !self.app_id.is_empty() {
+                Some(self.app_id.as_str())
+            } else {
+                self_id_text.as_deref()
+            };
+            if let Some(bot_id) = bot_mention_id {
+                let already_mentions_bot = segments.iter().any(|segment| {
+                    matches!(segment, UnifiedSegment::AtUser { user_id } if user_id == bot_id)
+                });
+                if !already_mentions_bot {
+                    segments.insert(
+                        0,
+                        UnifiedSegment::AtUser {
+                            user_id: bot_id.to_string(),
+                        },
+                    );
+                }
+            }
         }
         Self::attachments(data, &mut segments);
 
@@ -366,11 +397,66 @@ fn json_target(key: &str, value: i64) -> Value {
     Value::Object(object)
 }
 
+/// 将 QQ 官方消息正文里的 `<@ID>`、`<@!ID>`、`<@everyone>` 拆分为交错的文本与提及段，
+/// 不误伤 `<faceType=6,...>` 这类 QQ 官方表情标签。
+fn parse_content_segments(content: &str) -> Vec<UnifiedSegment> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    let mut scan = 0;
+
+    while let Some(rel) = content[scan..].find("<@") {
+        let start = scan + rel;
+        let Some(close_rel) = content[start + 2..].find('>') else {
+            break;
+        };
+        let end = start + 2 + close_rel + 1;
+        let raw_target = &content[start + 2..end - 1];
+        let target = raw_target.strip_prefix('!').unwrap_or(raw_target);
+
+        if is_valid_qq_mention_target(target) {
+            if start > cursor {
+                segments.push(UnifiedSegment::Text {
+                    text: content[cursor..start].to_string(),
+                });
+            }
+            if raw_target.eq_ignore_ascii_case("everyone") {
+                segments.push(UnifiedSegment::AtAll);
+            } else {
+                segments.push(UnifiedSegment::AtUser {
+                    user_id: target.to_string(),
+                });
+            }
+            cursor = end;
+            scan = end;
+        } else {
+            scan = start + 2;
+        }
+    }
+
+    if cursor < content.len() {
+        segments.push(UnifiedSegment::Text {
+            text: content[cursor..].to_string(),
+        });
+    }
+    segments
+}
+
+fn is_valid_qq_mention_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 128
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::QqAdapter;
     use crate::types::{GatewayPayload, OP_DISPATCH};
-    use nuono_app::platform::{MessageType, UnifiedEvent};
+    use nuono_app::platform::{MessageType, UnifiedEvent, UnifiedSegment};
     use serde_json::{Value, json};
 
     fn payload(event: &str, data: Value) -> GatewayPayload {
@@ -381,6 +467,18 @@ mod tests {
             s: Some(8),
             t: Some(event.into()),
         }
+    }
+
+    fn segment_summary(segments: &[UnifiedSegment]) -> Vec<(&'static str, String)> {
+        segments
+            .iter()
+            .map(|segment| match segment {
+                UnifiedSegment::Text { text } => ("text", text.clone()),
+                UnifiedSegment::AtUser { user_id } => ("at", user_id.clone()),
+                UnifiedSegment::AtAll => ("at_all", String::new()),
+                other => ("other", format!("{other:?}")),
+            })
+            .collect()
     }
 
     #[test]
@@ -406,6 +504,85 @@ mod tests {
         assert_eq!(message.raw["event_id"], "event-envelope");
         assert_eq!(message.raw["group_openid"], "group-a");
         assert_eq!(message.raw["native_user_openid"], "user-a");
+        assert_eq!(
+            segment_summary(&message.segments),
+            vec![("at", "app".into()), ("text", "hello".into())]
+        );
+    }
+
+    #[test]
+    fn group_at_does_not_duplicate_existing_bot_mention_and_normalizes_numeric_self_id() {
+        let adapter = QqAdapter::new("102030", "secret").with_self_id(8447102277510368683);
+
+        let with_app_mention = adapter
+            .convert_payload(&payload(
+                "GROUP_AT_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-app",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "<@!102030> /help"
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(msg_app) = with_app_mention else {
+            panic!("message")
+        };
+        assert_eq!(msg_app.content, "<@!102030> /help");
+        assert_eq!(
+            segment_summary(&msg_app.segments),
+            vec![("at", "102030".into()), ("text", " /help".into())]
+        );
+
+        let with_numeric_self = adapter
+            .convert_payload(&payload(
+                "GROUP_AT_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-self",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "<@!8447102277510368683> 你好"
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(msg_self) = with_numeric_self else {
+            panic!("message")
+        };
+        assert_eq!(
+            segment_summary(&msg_self.segments),
+            vec![("at", "102030".into()), ("text", " 你好".into())]
+        );
+    }
+
+    #[test]
+    fn parses_group_member_mentions_everyone_and_preserves_face_tags() {
+        let adapter = QqAdapter::new("102030", "secret");
+        let event = adapter
+            .convert_payload(&payload(
+                "GROUP_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-face",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "<@B7E7DFB352E16726DC31B0DD5D0E1D88> 看看 <@everyone> <faceType=6,faceId=\"0\",ext=\"eyJ0ZXh0IjoiIn0=\">"
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(message) = event else {
+            panic!("message")
+        };
+        assert_eq!(
+            segment_summary(&message.segments),
+            vec![
+                ("at", "B7E7DFB352E16726DC31B0DD5D0E1D88".into()),
+                ("text", " 看看 ".into()),
+                ("at_all", String::new()),
+                (
+                    "text",
+                    " <faceType=6,faceId=\"0\",ext=\"eyJ0ZXh0IjoiIn0=\">".into()
+                ),
+            ]
+        );
     }
 
     #[test]
