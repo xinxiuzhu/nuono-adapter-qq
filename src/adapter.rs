@@ -149,6 +149,126 @@ impl QqAdapter {
         }
     }
 
+    /// 解析 QQ 官方入站引用消息（`message_type == 103`、`message_scene.ext` 中的 `ref_msg_idx`、
+    /// `message_reference` 与 `msg_elements`），构造统一 `UnifiedSegment::Reply` 快照段。
+    fn extract_reply_segment(data: &Value) -> Option<UnifiedSegment> {
+        let is_reply_type = data.get("message_type").and_then(Value::as_i64) == Some(103);
+        let ref_from_reference = data
+            .get("message_reference")
+            .and_then(|r| Self::string(r, "message_id").or_else(|| Self::string(r, "id")));
+        let ref_from_scene = data
+            .get("message_scene")
+            .and_then(|scene| scene.get("ext"))
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries.iter().find_map(|entry| {
+                    let raw = entry.as_str()?;
+                    let value = raw.strip_prefix("ref_msg_idx=")?.trim();
+                    (!value.is_empty()).then(|| value.to_owned())
+                })
+            });
+
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        let mut sender_id = data.get("message_reference").and_then(|r| {
+            Self::string(r, "author_id")
+                .or_else(|| Self::string(r, "member_openid"))
+                .or_else(|| Self::string(r, "user_openid"))
+        });
+        let mut element_id = None;
+        if let Some(elements) = data.get("msg_elements") {
+            Self::collect_reply_elements(
+                elements,
+                &mut texts,
+                &mut images,
+                &mut sender_id,
+                &mut element_id,
+                0,
+            );
+        }
+
+        let message_id = ref_from_reference.or(ref_from_scene).or(element_id);
+        let text = (!texts.is_empty()).then(|| texts.join("\n"));
+
+        if !is_reply_type && message_id.is_none() {
+            return None;
+        }
+        let message_id = match message_id {
+            Some(id) => id,
+            None if text.is_some() || !images.is_empty() => String::new(),
+            None => return None,
+        };
+
+        Some(UnifiedSegment::Reply {
+            message_id,
+            text,
+            sender_id,
+            images,
+        })
+    }
+
+    fn collect_reply_elements(
+        value: &Value,
+        texts: &mut Vec<String>,
+        images: &mut Vec<String>,
+        sender_id: &mut Option<String>,
+        element_id: &mut Option<String>,
+        depth: usize,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let elements = match value {
+            Value::Array(items) => items.as_slice(),
+            Value::Object(_) => std::slice::from_ref(value),
+            _ => return,
+        };
+        for element in elements {
+            if element_id.is_none() {
+                *element_id =
+                    Self::string(element, "id").or_else(|| Self::string(element, "msg_id"));
+            }
+            if sender_id.is_none() {
+                *sender_id = Self::string(element, "author_user_openid").or_else(|| {
+                    element.get("author").and_then(|author| {
+                        Self::string(author, "member_openid")
+                            .or_else(|| Self::string(author, "user_openid"))
+                            .or_else(|| Self::string(author, "id"))
+                    })
+                });
+            }
+            if let Some(content) = Self::string(element, "content") {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed.to_owned());
+                }
+            }
+            if let Some(attachments) = element.get("attachments").and_then(Value::as_array) {
+                for attachment in attachments {
+                    let content_type = Self::string(attachment, "content_type").unwrap_or_default();
+                    if !content_type.starts_with("image/") {
+                        continue;
+                    }
+                    if let Some(url) = Self::string(attachment, "url")
+                        && !images.contains(&url)
+                    {
+                        images.push(url);
+                    }
+                }
+            }
+            if let Some(nested) = element.get("msg_elements") {
+                Self::collect_reply_elements(
+                    nested,
+                    texts,
+                    images,
+                    sender_id,
+                    element_id,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
     fn parse_timestamp(data: &Value) -> i64 {
         data.get("timestamp")
             .and_then(|value| match value {
@@ -297,6 +417,9 @@ impl QqAdapter {
             }
         }
         Self::attachments(data, &mut segments);
+        if let Some(reply) = Self::extract_reply_segment(data) {
+            segments.insert(0, reply);
+        }
 
         let mut raw = Self::raw_with_ids(payload, data, &native_message_id);
         if let Value::Object(ref mut map) = raw {
@@ -835,5 +958,134 @@ mod tests {
             .expect("friend del notice");
         let domain = crate::normalization::normalize_event(&bot, &friend_del, now).unwrap();
         assert_eq!(domain.notice(), Some(&NoticeKind::BotLeft));
+    }
+
+    #[test]
+    fn extracts_reply_snapshot_with_text_and_quoted_images_from_qq_type_103() {
+        use nuono_app::platform::normalization::{
+            BotIdentity, DomainEventKind, FileSource, IdentityKind, IdentityRef, IdentityScheme,
+            MessageSegment, Platform,
+        };
+
+        let adapter = QqAdapter::new("app-1", "secret");
+        adapter.set_self_id(102000001);
+        let payload = GatewayPayload {
+            op: OP_DISPATCH,
+            t: Some("GROUP_AT_MESSAGE_CREATE".into()),
+            s: Some(42),
+            id: Some("evt-reply-1".into()),
+            d: Some(json!({
+                "id": "msg-current-1",
+                "group_openid": "group-open-1",
+                "author": { "member_openid": "member-current" },
+                "content": " 表情包",
+                "message_type": 103,
+                "timestamp": "2026-12-03T12:00:00+08:00",
+                "message_scene": {
+                    "source": "default",
+                    "ext": [
+                        "msg_idx=REFIDX_CURRENT==",
+                        "ref_msg_idx=REFIDX_QUOTED=="
+                    ]
+                },
+                "attachments": [
+                    {
+                        "content_type": "image/png",
+                        "url": "https://cdn.example/current.png"
+                    }
+                ],
+                "msg_elements": [
+                    {
+                        "content": "原消息文本",
+                        "author": { "member_openid": "member-quoted" },
+                        "attachments": [
+                            {
+                                "content_type": "image/jpeg",
+                                "url": "https://cdn.example/quoted.jpg"
+                            },
+                            {
+                                "content_type": "audio/mpeg",
+                                "url": "https://cdn.example/ignored.mp3"
+                            }
+                        ],
+                        "msg_elements": [
+                            {
+                                "content": "嵌套引用文本",
+                                "attachments": [
+                                    {
+                                        "content_type": "image/png",
+                                        "url": "https://cdn.example/nested.png"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            })),
+        };
+
+        let event = adapter.convert_payload(&payload).expect("reply message");
+        let UnifiedEvent::Message(msg) = &event else {
+            panic!("expected message event");
+        };
+        // 队首应为 Reply 快照段，且被引用图片不能混入顶层 Image 段。
+        assert!(matches!(
+            msg.segments.first(),
+            Some(UnifiedSegment::Reply {
+                message_id,
+                text,
+                sender_id,
+                images,
+            }) if message_id == "REFIDX_QUOTED=="
+                && text.as_deref() == Some("原消息文本\n嵌套引用文本")
+                && sender_id.as_deref() == Some("member-quoted")
+                && images == &vec![
+                    "https://cdn.example/quoted.jpg".to_string(),
+                    "https://cdn.example/nested.png".to_string(),
+                ]
+        ));
+        let top_images: Vec<&str> = msg
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                UnifiedSegment::Image { url } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(top_images, vec!["https://cdn.example/current.png"]);
+
+        let bot = BotIdentity::new(
+            "qq-inst-1",
+            IdentityRef::new(
+                Platform::QqOfficial,
+                IdentityKind::Bot,
+                IdentityScheme::AppId,
+                "app-1",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let domain =
+            crate::normalization::normalize_event(&bot, &event, chrono::Utc::now()).unwrap();
+        let DomainEventKind::Message(domain_msg) = &domain.kind else {
+            panic!("expected domain message");
+        };
+        assert!(matches!(
+            domain_msg.segments.first(),
+            Some(MessageSegment::Reply {
+                message_id,
+                text,
+                sender_id,
+                images,
+            }) if message_id == "REFIDX_QUOTED=="
+                && text.as_deref() == Some("原消息文本\n嵌套引用文本")
+                && sender_id.as_deref() == Some("member-quoted")
+                && images == &vec![
+                    FileSource::Url("https://cdn.example/quoted.jpg".into()),
+                    FileSource::Url("https://cdn.example/nested.png".into()),
+                ]
+        ));
     }
 }
