@@ -1,7 +1,8 @@
 use async_trait::async_trait;
+use nuono_app::platform::normalization::NoticeKind;
 use nuono_app::platform::{
     Action, ActionTarget, AdapterCapabilities, MessageType, PlatformAdapter, SenderInfo,
-    UnifiedEvent, UnifiedMessage, UnifiedSegment,
+    UnifiedEvent, UnifiedMessage, UnifiedNotice, UnifiedSegment,
 };
 use nuono_error::{NuonoError, Result};
 use serde_json::{Map, Value};
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::client::{QqClient, QqClientConfig};
 use crate::types::{
-    EVENT_C2C_MESSAGE_CREATE, EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_MESSAGE_CREATE,
+    EVENT_C2C_MESSAGE_CREATE, EVENT_FRIEND_ADD, EVENT_FRIEND_DEL, EVENT_GROUP_ADD_ROBOT,
+    EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_DEL_ROBOT, EVENT_GROUP_MESSAGE_CREATE,
     GatewayPayload, OP_DISPATCH,
 };
 
@@ -147,6 +149,71 @@ impl QqAdapter {
         }
     }
 
+    fn parse_timestamp(data: &Value) -> i64 {
+        data.get("timestamp")
+            .and_then(|value| match value {
+                Value::Number(num) => num.as_i64(),
+                Value::String(text) => text.parse::<i64>().ok().or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(text)
+                        .ok()
+                        .map(|time| time.timestamp())
+                }),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn convert_robot_membership_notice(
+        &self,
+        payload: &GatewayPayload,
+        event_type: &str,
+        data: &Value,
+    ) -> Option<UnifiedEvent> {
+        let (kind, is_group) = match event_type {
+            EVENT_GROUP_ADD_ROBOT => (NoticeKind::BotJoined, true),
+            EVENT_GROUP_DEL_ROBOT => (NoticeKind::BotLeft, true),
+            EVENT_FRIEND_ADD => (NoticeKind::BotJoined, false),
+            EVENT_FRIEND_DEL => (NoticeKind::BotLeft, false),
+            _ => return None,
+        };
+        let native_id = payload
+            .id
+            .clone()
+            .or_else(|| Self::string(data, "event_id"))
+            .unwrap_or_else(|| format!("event-{}", payload.s.unwrap_or_default()));
+        let mut raw = Self::raw_with_ids(payload, data, &native_id);
+        let (group_id, actor_id) = if is_group {
+            let group = Self::string(data, "group_openid")?;
+            let operator = Self::string(data, "op_member_openid");
+            if let Value::Object(ref mut map) = raw {
+                map.insert("native_group_openid".into(), Value::String(group.clone()));
+                if let Some(op) = &operator {
+                    map.insert("native_user_openid".into(), Value::String(op.clone()));
+                }
+            }
+            (Some(group), operator)
+        } else {
+            let user = Self::string(data, "openid")?;
+            if let Value::Object(ref mut map) = raw {
+                map.insert("native_user_openid".into(), Value::String(user.clone()));
+            }
+            (None, Some(user))
+        };
+        let target_id = (!self.app_id.is_empty()).then(|| self.app_id.clone());
+        let notice = UnifiedNotice::new(
+            self.current_self_id(),
+            kind,
+            event_type.to_ascii_lowercase(),
+            "",
+            raw,
+        )
+        .with_actor(actor_id)
+        .with_target(target_id)
+        .with_group(group_id)
+        .with_time(Self::parse_timestamp(data));
+        Some(UnifiedEvent::Notice(notice))
+    }
+
     pub fn convert_payload(&self, payload: &GatewayPayload) -> Option<UnifiedEvent> {
         if payload.t.as_deref() == Some("INTERACTION_CREATE") {
             return self.convert_interaction(payload);
@@ -156,6 +223,12 @@ impl QqAdapter {
         }
         let event_type = payload.t.as_deref()?;
         let data = payload.d.as_ref()?;
+        if matches!(
+            event_type,
+            EVENT_GROUP_ADD_ROBOT | EVENT_GROUP_DEL_ROBOT | EVENT_FRIEND_ADD | EVENT_FRIEND_DEL
+        ) {
+            return self.convert_robot_membership_notice(payload, event_type, data);
+        }
         if !matches!(
             event_type,
             EVENT_GROUP_AT_MESSAGE_CREATE | EVENT_GROUP_MESSAGE_CREATE | EVENT_C2C_MESSAGE_CREATE
@@ -662,5 +735,105 @@ mod tests {
                 .convert_payload(&payload("AT_MESSAGE_CREATE", json!({})))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn maps_robot_group_and_friend_membership_events_to_typed_notices() {
+        use nuono_app::platform::normalization::{
+            BotIdentity, ConversationRef, IdentityKind, IdentityRef, IdentityScheme, NoticeKind,
+            Platform, Utc,
+        };
+
+        let adapter = QqAdapter::new("app-1", "secret").with_self_id(7);
+        let bot = BotIdentity::new(
+            "qq-inst",
+            IdentityRef::new(
+                Platform::QqOfficial,
+                IdentityKind::Bot,
+                IdentityScheme::AppId,
+                "app-1",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let now = Utc::now();
+
+        let add_group = adapter
+            .convert_payload(&payload(
+                "GROUP_ADD_ROBOT",
+                json!({
+                    "timestamp": 1700000000,
+                    "group_openid": "group-open-1",
+                    "op_member_openid": "op-member-1"
+                }),
+            ))
+            .expect("group add robot notice");
+        let domain = crate::normalization::normalize_event(&bot, &add_group, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotJoined));
+        assert_eq!(
+            domain.actor.as_ref().unwrap().value().as_str(),
+            "op-member-1"
+        );
+        assert_eq!(
+            domain
+                .actor
+                .as_ref()
+                .unwrap()
+                .namespace()
+                .map(|ns| ns.as_str()),
+            Some("app-1/groups/group-open-1")
+        );
+        assert_eq!(domain.target.as_ref(), Some(&bot.account_id));
+        assert!(matches!(
+            domain.conversation,
+            Some(ConversationRef::Group { ref group }) if group.value().as_str() == "group-open-1"
+        ));
+
+        let del_group = adapter
+            .convert_payload(&payload(
+                "GROUP_DEL_ROBOT",
+                json!({
+                    "timestamp": 1700000001,
+                    "group_openid": "group-open-1",
+                    "op_member_openid": "op-member-1"
+                }),
+            ))
+            .expect("group del robot notice");
+        let domain = crate::normalization::normalize_event(&bot, &del_group, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotLeft));
+
+        let friend_add = adapter
+            .convert_payload(&payload(
+                "FRIEND_ADD",
+                json!({
+                    "timestamp": 1700000002,
+                    "openid": "c2c-user-1"
+                }),
+            ))
+            .expect("friend add notice");
+        let domain = crate::normalization::normalize_event(&bot, &friend_add, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotJoined));
+        assert_eq!(
+            domain.actor.as_ref().unwrap().value().as_str(),
+            "c2c-user-1"
+        );
+        assert!(matches!(
+            domain.conversation,
+            Some(ConversationRef::Direct { .. })
+        ));
+
+        let friend_del = adapter
+            .convert_payload(&payload(
+                "FRIEND_DEL",
+                json!({
+                    "timestamp": 1700000003,
+                    "openid": "c2c-user-1"
+                }),
+            ))
+            .expect("friend del notice");
+        let domain = crate::normalization::normalize_event(&bot, &friend_del, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotLeft));
     }
 }

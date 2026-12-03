@@ -60,12 +60,12 @@ impl QqAdapter {
             }
             _ => return None,
         }
-        Some(UnifiedEvent::Notice(UnifiedNotice {
-            self_id: self.compatibility_self_id(),
-            notice_type: "interaction".into(),
-            sub_type: "button".into(),
+        Some(UnifiedEvent::Notice(UnifiedNotice::custom(
+            self.compatibility_self_id(),
+            "interaction",
+            "button",
             raw,
-        }))
+        )))
     }
 }
 

@@ -196,6 +196,10 @@ pub const OP_CALLBACK_VALIDATION: i32 = 13;
 pub const EVENT_GROUP_AT_MESSAGE_CREATE: &str = "GROUP_AT_MESSAGE_CREATE";
 pub const EVENT_GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
 pub const EVENT_C2C_MESSAGE_CREATE: &str = "C2C_MESSAGE_CREATE";
+pub const EVENT_GROUP_ADD_ROBOT: &str = "GROUP_ADD_ROBOT";
+pub const EVENT_GROUP_DEL_ROBOT: &str = "GROUP_DEL_ROBOT";
+pub const EVENT_FRIEND_ADD: &str = "FRIEND_ADD";
+pub const EVENT_FRIEND_DEL: &str = "FRIEND_DEL";
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]

@@ -2,7 +2,8 @@
 
 use nuono_app::platform::normalization::{
     BotIdentity, ConversationRef, DateTime, DomainEvent, DomainModelError, EventMetadataPaths,
-    IdentityKind, IdentityScheme, Platform, Utc, first_string, identity, missing, normalize_with,
+    IdentityKind, IdentityScheme, NoticeContext, NoticeKind, Platform, Utc, first_string, identity,
+    missing, non_sentinel, normalize_with,
 };
 use nuono_app::platform::{MessageType, UnifiedEvent};
 
@@ -27,9 +28,13 @@ pub fn normalize_event(
             field: "bot.account_id.platform",
         });
     }
-    normalize_with(bot, event, received_at, METADATA_PATHS, |message| {
-        let app_id = bot.account_id.value().as_str().to_owned();
-        match message.message_type {
+    let app_id = bot.account_id.value().as_str().to_owned();
+    normalize_with(
+        bot,
+        event,
+        received_at,
+        METADATA_PATHS,
+        |message| match message.message_type {
             MessageType::Private => {
                 let actor_id = first_string(
                     &message.raw,
@@ -45,7 +50,7 @@ pub fn normalize_event(
                     IdentityKind::User,
                     IdentityScheme::OpenId,
                     actor_id,
-                    Some(app_id),
+                    Some(app_id.clone()),
                 )?;
                 Ok((actor.clone(), ConversationRef::direct(actor, None)?))
             }
@@ -81,7 +86,7 @@ pub fn normalize_event(
                     IdentityKind::Group,
                     IdentityScheme::OpenId,
                     group_id,
-                    Some(app_id),
+                    Some(app_id.clone()),
                 )?;
                 Ok((actor, ConversationRef::group(group)?))
             }
@@ -89,6 +94,75 @@ pub fn normalize_event(
                 field: "message_type",
                 expected: "QQ Official C2C or group message support",
             }),
-        }
-    })
+        },
+        |notice| {
+            let group_id = notice
+                .group_id
+                .as_deref()
+                .and_then(non_sentinel)
+                .or_else(|| {
+                    first_string(&notice.raw, &[&["group_openid"], &["native_group_openid"]])
+                });
+            let actor_raw = notice
+                .actor_id
+                .as_deref()
+                .and_then(non_sentinel)
+                .or_else(|| {
+                    first_string(
+                        &notice.raw,
+                        &[&["op_member_openid"], &["openid"], &["native_user_openid"]],
+                    )
+                });
+
+            let (actor, conversation) = if let Some(group_id) = group_id {
+                let actor = actor_raw
+                    .map(|actor_id| {
+                        identity(
+                            Platform::QqOfficial,
+                            IdentityKind::User,
+                            IdentityScheme::OpenId,
+                            actor_id,
+                            Some(format!("{app_id}/groups/{group_id}")),
+                        )
+                    })
+                    .transpose()?;
+                let group = identity(
+                    Platform::QqOfficial,
+                    IdentityKind::Group,
+                    IdentityScheme::OpenId,
+                    group_id,
+                    Some(app_id.clone()),
+                )?;
+                (actor, Some(ConversationRef::group(group)?))
+            } else {
+                let actor = actor_raw
+                    .map(|actor_id| {
+                        identity(
+                            Platform::QqOfficial,
+                            IdentityKind::User,
+                            IdentityScheme::OpenId,
+                            actor_id,
+                            Some(app_id.clone()),
+                        )
+                    })
+                    .transpose()?;
+                let conversation = actor
+                    .as_ref()
+                    .map(|user| ConversationRef::direct(user.clone(), None))
+                    .transpose()?;
+                (actor, conversation)
+            };
+
+            let target = match notice.kind {
+                NoticeKind::BotJoined | NoticeKind::BotLeft => Some(bot.account_id.clone()),
+                _ => None,
+            };
+
+            Ok(NoticeContext {
+                actor,
+                target,
+                conversation,
+            })
+        },
+    )
 }

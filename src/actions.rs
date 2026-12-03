@@ -357,6 +357,10 @@ impl QqActionSink {
                 // 入站消息的 HTTP 附件自带下载链接并由插件 SDK 直接按 URL 读取；QQ 官方适配器不额外提供基于专有句柄的入站文件读取。
                 Ok(json!({"status":"unsupported"}))
             }
+            "get_message" | "get_msg" => {
+                // QQ 官方机器人 v2 群聊/单聊 API 不提供按消息 ID 反查历史消息正文的接口，显式返回 unsupported。
+                Ok(json!({"status":"unsupported"}))
+            }
             "read_user_avatar" => {
                 let request = serde_json::from_value(Self::params(&action).clone())
                     .map_err(|_| NuonoError::Validation("QQ 头像请求格式无效".into()))?;
@@ -490,6 +494,12 @@ mod tests {
                 "target":target,"base64":"e30=","file_name":"export.json","content_type":"application/json"
             }})).await.unwrap(), json!({"status":"unsupported"}));
         }
+        assert_eq!(
+            sink.call_action(json!({"action":"get_message","params":{"message_id":"msg-1"}}))
+                .await
+                .unwrap(),
+            json!({"status":"unsupported"})
+        );
     }
 
     #[test]
