@@ -87,6 +87,8 @@ pub struct BotInfo {
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
+    pub member_nickname: Option<String>,
+    #[serde(default)]
     pub avatar: Option<String>,
 }
 
@@ -102,6 +104,8 @@ pub struct GroupMessage {
     pub group_openid: String,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub mentions: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +128,8 @@ pub struct C2cMessage {
     pub author_user_openid: String,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub mentions: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +140,8 @@ pub struct Author {
     pub member_openid: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub member_nickname: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
 }
@@ -198,8 +206,12 @@ pub const EVENT_GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
 pub const EVENT_C2C_MESSAGE_CREATE: &str = "C2C_MESSAGE_CREATE";
 pub const EVENT_GROUP_ADD_ROBOT: &str = "GROUP_ADD_ROBOT";
 pub const EVENT_GROUP_DEL_ROBOT: &str = "GROUP_DEL_ROBOT";
+pub const EVENT_GROUP_MSG_REJECT: &str = "GROUP_MSG_REJECT";
+pub const EVENT_GROUP_MSG_RECEIVE: &str = "GROUP_MSG_RECEIVE";
 pub const EVENT_FRIEND_ADD: &str = "FRIEND_ADD";
 pub const EVENT_FRIEND_DEL: &str = "FRIEND_DEL";
+pub const EVENT_C2C_MSG_REJECT: &str = "C2C_MSG_REJECT";
+pub const EVENT_C2C_MSG_RECEIVE: &str = "C2C_MSG_RECEIVE";
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]

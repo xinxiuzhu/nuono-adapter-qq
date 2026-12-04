@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::client::{QqClient, QqClientConfig};
 use crate::types::{
-    EVENT_C2C_MESSAGE_CREATE, EVENT_FRIEND_ADD, EVENT_FRIEND_DEL, EVENT_GROUP_ADD_ROBOT,
-    EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_DEL_ROBOT, EVENT_GROUP_MESSAGE_CREATE,
-    GatewayPayload, OP_DISPATCH,
+    EVENT_C2C_MESSAGE_CREATE, EVENT_C2C_MSG_RECEIVE, EVENT_C2C_MSG_REJECT, EVENT_FRIEND_ADD,
+    EVENT_FRIEND_DEL, EVENT_GROUP_ADD_ROBOT, EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_DEL_ROBOT,
+    EVENT_GROUP_MESSAGE_CREATE, EVENT_GROUP_MSG_RECEIVE, EVENT_GROUP_MSG_REJECT, GatewayPayload,
+    OP_DISPATCH,
 };
 
 pub struct QqAdapter {
@@ -292,8 +293,24 @@ impl QqAdapter {
         let (kind, is_group) = match event_type {
             EVENT_GROUP_ADD_ROBOT => (NoticeKind::BotJoined, true),
             EVENT_GROUP_DEL_ROBOT => (NoticeKind::BotLeft, true),
+            EVENT_GROUP_MSG_REJECT | EVENT_GROUP_MSG_RECEIVE => (
+                NoticeKind::Custom {
+                    kind: event_type.to_ascii_lowercase(),
+                    data: data.clone(),
+                    raw: data.clone(),
+                },
+                true,
+            ),
             EVENT_FRIEND_ADD => (NoticeKind::BotJoined, false),
             EVENT_FRIEND_DEL => (NoticeKind::BotLeft, false),
+            EVENT_C2C_MSG_REJECT | EVENT_C2C_MSG_RECEIVE => (
+                NoticeKind::Custom {
+                    kind: event_type.to_ascii_lowercase(),
+                    data: data.clone(),
+                    raw: data.clone(),
+                },
+                false,
+            ),
             _ => return None,
         };
         let native_id = payload
@@ -345,7 +362,14 @@ impl QqAdapter {
         let data = payload.d.as_ref()?;
         if matches!(
             event_type,
-            EVENT_GROUP_ADD_ROBOT | EVENT_GROUP_DEL_ROBOT | EVENT_FRIEND_ADD | EVENT_FRIEND_DEL
+            EVENT_GROUP_ADD_ROBOT
+                | EVENT_GROUP_DEL_ROBOT
+                | EVENT_GROUP_MSG_REJECT
+                | EVENT_GROUP_MSG_RECEIVE
+                | EVENT_FRIEND_ADD
+                | EVENT_FRIEND_DEL
+                | EVENT_C2C_MSG_REJECT
+                | EVENT_C2C_MSG_RECEIVE
         ) {
             return self.convert_robot_membership_notice(payload, event_type, data);
         }
@@ -416,6 +440,26 @@ impl QqAdapter {
                 }
             }
         }
+        // 解析 GROUP_AT_MESSAGE_CREATE 等事件下发的 `mentions` 数组（被 @ 的其他群成员），去重补齐到段列表。
+        if let Some(mentions) = data.get("mentions").and_then(Value::as_array) {
+            for item in mentions {
+                let Some(mentioned_id) = Self::string(item, "member_openid")
+                    .or_else(|| Self::string(item, "user_openid"))
+                    .or_else(|| Self::string(item, "id"))
+                    .filter(|id| !id.trim().is_empty())
+                else {
+                    continue;
+                };
+                let already_present = segments.iter().any(|segment| {
+                    matches!(segment, UnifiedSegment::AtUser { user_id } if user_id == &mentioned_id)
+                });
+                if !already_present {
+                    segments.push(UnifiedSegment::AtUser {
+                        user_id: mentioned_id,
+                    });
+                }
+            }
+        }
         Self::attachments(data, &mut segments);
         if let Some(reply) = Self::extract_reply_segment(data) {
             segments.insert(0, reply);
@@ -435,6 +479,8 @@ impl QqAdapter {
 
         let author = data.get("author");
         let nickname = author.and_then(|a| Self::string(a, "username"));
+        let card = author.and_then(|a| Self::string(a, "member_nickname"));
+        let role = author.and_then(|a| Self::string(a, "member_role"));
         let timestamp = Self::string(data, "timestamp")
             .and_then(|value| {
                 value.parse::<i64>().ok().or_else(|| {
@@ -471,8 +517,8 @@ impl QqAdapter {
             sender: SenderInfo {
                 user_id: native_user,
                 nickname,
-                card: None,
-                role: None,
+                card,
+                role,
             },
             time: timestamp,
             raw,
@@ -618,7 +664,8 @@ fn parse_content_segments(content: &str) -> Vec<UnifiedSegment> {
                     text: content[cursor..start].to_string(),
                 });
             }
-            if raw_target.eq_ignore_ascii_case("everyone") {
+            if raw_target.eq_ignore_ascii_case("everyone") || raw_target.eq_ignore_ascii_case("all")
+            {
                 segments.push(UnifiedSegment::AtAll);
             } else {
                 segments.push(UnifiedSegment::AtUser {
@@ -1087,5 +1134,123 @@ mod tests {
                     FileSource::Url("https://cdn.example/nested.png".into()),
                 ]
         ));
+    }
+
+    #[test]
+    fn parses_mentions_array_and_author_member_nickname_without_duplicates() {
+        let adapter = QqAdapter::new("app-1", "secret").with_self_id(7);
+        let event = adapter
+            .convert_payload(&payload(
+                "GROUP_AT_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-mentions-1",
+                    "group_openid": "group-a",
+                    "author": {
+                        "member_openid": "sender-open",
+                        "username": "原始昵称",
+                        "member_nickname": "群内名片",
+                        "member_role": "admin"
+                    },
+                    "content": "<@!member-inline> 看看",
+                    "mentions": [
+                        {"member_openid": "member-inline"},
+                        {"id": "member-extra"},
+                        {"user_openid": "member-extra"}
+                    ]
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(message) = event else {
+            panic!("expected message event");
+        };
+        assert_eq!(message.sender.nickname.as_deref(), Some("原始昵称"));
+        assert_eq!(message.sender.card.as_deref(), Some("群内名片"));
+        assert_eq!(message.sender.role.as_deref(), Some("admin"));
+        assert_eq!(
+            segment_summary(&message.segments),
+            vec![
+                ("at", "app-1".into()),
+                ("at", "member-inline".into()),
+                ("text", " 看看".into()),
+                ("at", "member-extra".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_group_and_c2c_msg_reject_receive_events_to_custom_notices() {
+        use nuono_app::platform::normalization::{
+            BotIdentity, ConversationRef, IdentityKind, IdentityRef, IdentityScheme, NoticeKind,
+            Platform, Utc,
+        };
+
+        let adapter = QqAdapter::new("app-1", "secret").with_self_id(7);
+        let bot = BotIdentity::new(
+            "qq-inst",
+            IdentityRef::new(
+                Platform::QqOfficial,
+                IdentityKind::Bot,
+                IdentityScheme::AppId,
+                "app-1",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let now = Utc::now();
+
+        for event_name in ["GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE"] {
+            let notice = adapter
+                .convert_payload(&payload(
+                    event_name,
+                    json!({
+                        "timestamp": 1700000010,
+                        "group_openid": "group-open-1",
+                        "op_member_openid": "op-member-1"
+                    }),
+                ))
+                .expect("group push toggle notice");
+            let domain = crate::normalization::normalize_event(&bot, &notice, now).unwrap();
+            let expected = event_name.to_ascii_lowercase();
+            assert!(matches!(
+                domain.notice(),
+                Some(NoticeKind::Custom { kind, .. }) if kind == &expected
+            ));
+            assert_eq!(
+                domain.actor.as_ref().unwrap().value().as_str(),
+                "op-member-1"
+            );
+            assert!(matches!(
+                domain.conversation,
+                Some(ConversationRef::Group { ref group }) if group.value().as_str() == "group-open-1"
+            ));
+        }
+
+        for event_name in ["C2C_MSG_REJECT", "C2C_MSG_RECEIVE"] {
+            let notice = adapter
+                .convert_payload(&payload(
+                    event_name,
+                    json!({
+                        "timestamp": 1700000020,
+                        "openid": "c2c-user-1"
+                    }),
+                ))
+                .expect("c2c push toggle notice");
+            let domain = crate::normalization::normalize_event(&bot, &notice, now).unwrap();
+            let expected = event_name.to_ascii_lowercase();
+            assert!(matches!(
+                domain.notice(),
+                Some(NoticeKind::Custom { kind, .. }) if kind == &expected
+            ));
+            assert_eq!(
+                domain.actor.as_ref().unwrap().value().as_str(),
+                "c2c-user-1"
+            );
+            assert!(matches!(
+                domain.conversation,
+                Some(ConversationRef::Direct { .. })
+            ));
+        }
     }
 }

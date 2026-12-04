@@ -152,7 +152,66 @@ impl QqActionSink {
             .map(str::to_string)
     }
 
+    fn is_mention_all(data: &Value) -> bool {
+        data.get("qq")
+            .or_else(|| data.get("user_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|raw| {
+                raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("everyone")
+            })
+    }
+
+    fn reply_sender_id(params: &Value) -> Option<String> {
+        Self::string_id(params.get("openid")).or_else(|| {
+            params
+                .get("reply_context")
+                .and_then(|ctx| Self::string_id(ctx.get("openid")))
+        })
+    }
+
+    /// 将与 Markdown 混排的 `at`/`mention` 消息段转换为官 Q 标准 Markdown 提及标签，避免被富消息解析器拦截。
+    fn rewrite_rich_mentions(message: &Value) -> NuonoResult<Value> {
+        let Some(items) = message.as_array() else {
+            return Ok(message.clone());
+        };
+        let has_markdown = items
+            .iter()
+            .any(|seg| matches!(seg.get("type").and_then(Value::as_str), Some("markdown")));
+        if !has_markdown {
+            return Ok(message.clone());
+        }
+        let mut rewritten = Vec::with_capacity(items.len());
+        for seg in items {
+            let kind = seg.get("type").and_then(Value::as_str).unwrap_or("");
+            let data = seg.get("data").unwrap_or(&Value::Null);
+            if matches!(kind, "at" | "mention") {
+                let tag = if Self::is_mention_all(data) {
+                    "<qqbot-at-everyone />".to_string()
+                } else {
+                    let value =
+                        nuono_app::platform::outbound::mention_user_id(data).ok_or_else(|| {
+                            NuonoError::MessageFormat("QQ 用户标签缺少原生身份".into())
+                        })?;
+                    format!("<qqbot-at-user id=\"{value}\" />")
+                };
+                rewritten.push(json!({"type": "markdown", "data": {"content": tag}}));
+            } else {
+                rewritten.push(seg.clone());
+            }
+        }
+        Ok(Value::Array(rewritten))
+    }
+
+    #[cfg(test)]
     fn parse_message(value: &Value) -> NuonoResult<OutgoingMessage> {
+        Self::parse_message_with_context(value, false, None)
+    }
+
+    fn parse_message_with_context(
+        value: &Value,
+        is_group_passive_reply: bool,
+        reply_sender_id: Option<&str>,
+    ) -> NuonoResult<OutgoingMessage> {
         match value {
             Value::String(text) => Ok(OutgoingMessage {
                 text: text.clone(),
@@ -162,27 +221,46 @@ impl QqActionSink {
             Value::Array(segments) => {
                 let mut text = String::new();
                 let mut media = Vec::new();
+                let mut skipped_sender_mention: Option<String> = None;
+                let mut trim_next_leading_space = false;
                 for segment in segments {
                     let kind = segment.get("type").and_then(Value::as_str).unwrap_or("");
                     let data = segment.get("data").unwrap_or(&Value::Null);
                     match kind {
                         "text" => {
-                            if let Some(value) = data.get("text").and_then(Value::as_str) {
-                                text.push_str(value);
+                            if let Some(mut chunk) = data.get("text").and_then(Value::as_str) {
+                                if trim_next_leading_space {
+                                    chunk = chunk.strip_prefix(' ').unwrap_or(chunk);
+                                    trim_next_leading_space = false;
+                                }
+                                text.push_str(chunk);
                             }
                         }
                         "at" | "mention" => {
-                            // QQ 官方 v2 群聊/单聊 API 不支持结构化的 `@用户` 字段；
-                            // 此处降级为拼入明文 `@标识 `，仅作文本展示，不会触发客户端的 `@` 提醒。
+                            trim_next_leading_space = false;
+                            if Self::is_mention_all(data) {
+                                text.push_str("@everyone ");
+                                continue;
+                            }
                             let value = nuono_app::platform::outbound::mention_user_id(data)
                                 .ok_or_else(|| {
                                     NuonoError::MessageFormat("QQ 用户标签缺少原生身份".into())
                                 })?;
-                            text.push('@');
-                            text.push_str(&value);
-                            text.push(' ');
+                            // 官 Q 群聊被动回复（带 `msg_id`）会由平台自动在消息头 @ 原发信人；
+                            // 若插件再次传入针对同一发信人的 At 段，此处去重省略，避免暴露明文 OpenID 或出现重复 @。
+                            if is_group_passive_reply
+                                && reply_sender_id.is_some_and(|sender| sender == value)
+                            {
+                                skipped_sender_mention = Some(value);
+                                trim_next_leading_space = true;
+                            } else {
+                                text.push_str("<@!");
+                                text.push_str(&value);
+                                text.push_str("> ");
+                            }
                         }
                         "image" | "video" | "record" | "voice" | "file" => {
+                            trim_next_leading_space = false;
                             let source = Self::media_source(segment).ok_or_else(|| {
                                 NuonoError::MessageFormat(format!("QQ {kind} 消息段缺少 file/url"))
                             })?;
@@ -211,6 +289,15 @@ impl QqActionSink {
                         }
                         _ => {}
                     }
+                }
+                // 若整条消息仅包含一个被去重的 @发信人 段且无正文和媒体，则回退输出内嵌标签以防发送空内容。
+                if text.trim().is_empty()
+                    && media.is_empty()
+                    && let Some(sender) = skipped_sender_mention
+                {
+                    text.push_str("<@!");
+                    text.push_str(&sender);
+                    text.push('>');
                 }
                 Ok(OutgoingMessage {
                     text,
@@ -252,7 +339,8 @@ impl QqActionSink {
         let target = decode_action_target(action)?;
         let message = Self::message_value(action)
             .ok_or_else(|| NuonoError::MessageFormat("QQ action 缺少 message".into()))?;
-        if let Some(rich) = nuono_app::rich_message::RichMessage::from_segments(message)? {
+        let rich_message = Self::rewrite_rich_mentions(message)?;
+        if let Some(rich) = nuono_app::rich_message::RichMessage::from_segments(&rich_message)? {
             let reply = Self::reply_context(params);
             let client = self.messenger.client();
             let operation = async {
@@ -260,7 +348,7 @@ impl QqActionSink {
                     client,
                     self.images.as_deref(),
                     &target,
-                    message,
+                    &rich_message,
                     rich,
                 )
                 .await?;
@@ -287,8 +375,16 @@ impl QqActionSink {
                 response,
             )?]));
         }
-        let mut outgoing = Self::parse_message(message)?;
-        outgoing.reply = Self::reply_context(params);
+        let reply = Self::reply_context(params);
+        let is_group_passive_reply = matches!(target, MessageTarget::Group(_))
+            && matches!(reply, Some(ReplyContext::Message(_)));
+        let reply_sender = Self::reply_sender_id(params);
+        let mut outgoing = Self::parse_message_with_context(
+            message,
+            is_group_passive_reply,
+            reply_sender.as_deref(),
+        )?;
+        outgoing.reply = reply;
         let response = self
             .messenger
             .send(&target, outgoing)
@@ -574,28 +670,67 @@ mod tests {
     #[test]
     fn parses_text_and_media_segments() {
         let message = json!([
-            {"type": "text", "data": {"text": "hello"}},
+            {"type": "text", "data": {"text": "hello "}},
             {"type": "mention", "data": {"user_id": "user-openid"}},
             {"type": "image", "data": {"file": "https://example/image.png"}}
         ]);
         let outgoing = QqActionSink::parse_message(&message).expect("message");
-        assert_eq!(outgoing.text, "hello@user-openid ");
+        assert_eq!(outgoing.text, "hello <@!user-openid> ");
         assert_eq!(outgoing.media.len(), 1);
         assert_eq!(outgoing.media[0].media_type, MediaType::Image);
         assert_eq!(outgoing.media[0].source, "https://example/image.png");
     }
 
     #[test]
-    fn mention_degradation_keeps_exact_native_labels() {
+    fn mentions_encode_official_inline_tags_and_deduplicate_passive_reply_sender() {
+        // 非被动回复或 @ 其他群成员时使用官 Q 内嵌格式，不输出明文 @openid。
         for (id, label) in [
-            (json!("00123"), "@00123 "),
-            (json!("user-openid"), "@user-openid "),
-            (json!(18446744073709551615_u64), "@18446744073709551615 "),
+            (json!("00123"), "<@!00123> "),
+            (json!("user-openid"), "<@!user-openid> "),
+            (json!(18446744073709551615_u64), "<@!18446744073709551615> "),
+            (json!("all"), "@everyone "),
         ] {
             let outgoing =
                 QqActionSink::parse_message(&json!([{"type":"at","data":{"qq":id}}])).unwrap();
             assert_eq!(outgoing.text, label);
         }
         assert!(QqActionSink::parse_message(&json!([{"type":"at","data":{"qq":true}}])).is_err());
+
+        // 群聊被动回复针对原发信人的 @ 自动去重并清理紧邻的前导空格，避免双 @ 或暴露 OpenID。
+        let reply_msg = json!([
+            {"type": "at", "data": {"qq": "789BBEAE7C5853743BEDC07EEFF3B37E"}},
+            {"type": "text", "data": {"text": " 你好呀！"}}
+        ]);
+        let deduped = QqActionSink::parse_message_with_context(
+            &reply_msg,
+            true,
+            Some("789BBEAE7C5853743BEDC07EEFF3B37E"),
+        )
+        .unwrap();
+        assert_eq!(deduped.text, "你好呀！");
+
+        // 群聊被动回复中 @ 其他成员仍然保留官 Q 内嵌标签。
+        let other_at =
+            QqActionSink::parse_message_with_context(&reply_msg, true, Some("ANOTHER_OPENID"))
+                .unwrap();
+        assert_eq!(
+            other_at.text,
+            "<@!789BBEAE7C5853743BEDC07EEFF3B37E>  你好呀！"
+        );
+
+        // Markdown 消息中的 @ 转为官方 <qqbot-at-user> / <qqbot-at-everyone /> 标签。
+        let md = json!([
+            {"type": "at", "data": {"qq": "MEMBER_OPENID"}},
+            {"type": "markdown", "data": {"content": " 欢迎入群 "}},
+            {"type": "at", "data": {"qq": "all"}}
+        ]);
+        let rewritten = QqActionSink::rewrite_rich_mentions(&md).unwrap();
+        let rich = nuono_app::rich_message::RichMessage::from_segments(&rewritten)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rich.content(),
+            "<qqbot-at-user id=\"MEMBER_OPENID\" /> 欢迎入群 <qqbot-at-everyone />"
+        );
     }
 }
