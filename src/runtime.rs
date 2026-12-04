@@ -41,8 +41,13 @@ impl AdapterProvider for Provider {
                 })
                 .collect()
         };
-        let mut intents = ConfigField::number("intents", "Intents", "Gateway 事件位掩码", INTENTS)
-            .with_section("advanced");
+        let mut intents = ConfigField::number(
+            "intents",
+            "Intents",
+            "Gateway 事件位掩码（默认订阅群聊/单聊与交互事件；若已开通群成员进退/入群申请权限，可叠加 1 << 24 = 16777216）",
+            INTENTS,
+        )
+        .with_section("advanced");
         intents.min = Some(0);
         intents.max = Some(i64::MAX);
         AdapterDescriptor {

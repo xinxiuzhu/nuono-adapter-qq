@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use nuono_app::platform::normalization::NoticeKind;
 use nuono_app::platform::{
     Action, ActionTarget, AdapterCapabilities, MessageType, PlatformAdapter, SenderInfo,
-    UnifiedEvent, UnifiedMessage, UnifiedNotice, UnifiedSegment,
+    UnifiedEvent, UnifiedMessage, UnifiedNotice, UnifiedRequest, UnifiedSegment,
 };
 use nuono_error::{NuonoError, Result};
 use serde_json::{Map, Value};
@@ -13,8 +13,9 @@ use crate::client::{QqClient, QqClientConfig};
 use crate::types::{
     EVENT_C2C_MESSAGE_CREATE, EVENT_C2C_MSG_RECEIVE, EVENT_C2C_MSG_REJECT, EVENT_FRIEND_ADD,
     EVENT_FRIEND_DEL, EVENT_GROUP_ADD_ROBOT, EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_DEL_ROBOT,
-    EVENT_GROUP_MESSAGE_CREATE, EVENT_GROUP_MSG_RECEIVE, EVENT_GROUP_MSG_REJECT, GatewayPayload,
-    OP_DISPATCH,
+    EVENT_GROUP_JOIN_REQUEST, EVENT_GROUP_MEMBER_ADD, EVENT_GROUP_MEMBER_REMOVE,
+    EVENT_GROUP_MESSAGE_CREATE, EVENT_GROUP_MSG_RECEIVE, EVENT_GROUP_MSG_REJECT,
+    EVENT_INTERACTION_CREATE, GatewayPayload, OP_DISPATCH,
 };
 
 pub struct QqAdapter {
@@ -351,8 +352,81 @@ impl QqAdapter {
         Some(UnifiedEvent::Notice(notice))
     }
 
+    fn convert_group_member_notice(
+        &self,
+        payload: &GatewayPayload,
+        event_type: &str,
+        data: &Value,
+    ) -> Option<UnifiedEvent> {
+        let kind = match event_type {
+            EVENT_GROUP_MEMBER_ADD => NoticeKind::MemberJoined,
+            EVENT_GROUP_MEMBER_REMOVE => NoticeKind::MemberLeft,
+            _ => return None,
+        };
+        let group = Self::string(data, "group_openid")?;
+        let member =
+            Self::string(data, "member_openid").or_else(|| Self::string(data, "user_openid"))?;
+        let native_id = payload
+            .id
+            .clone()
+            .or_else(|| Self::string(data, "event_id"))
+            .unwrap_or_else(|| format!("event-{}", payload.s.unwrap_or_default()));
+        let mut raw = Self::raw_with_ids(payload, data, &native_id);
+        if let Value::Object(ref mut map) = raw {
+            map.insert("native_group_openid".into(), Value::String(group.clone()));
+            map.insert("native_user_openid".into(), Value::String(member.clone()));
+        }
+        let notice = UnifiedNotice::new(
+            self.current_self_id(),
+            kind,
+            event_type.to_ascii_lowercase(),
+            "",
+            raw,
+        )
+        .with_target(Some(member))
+        .with_group(Some(group))
+        .with_time(Self::parse_timestamp(data));
+        Some(UnifiedEvent::Notice(notice))
+    }
+
+    fn convert_group_join_request(
+        &self,
+        payload: &GatewayPayload,
+        data: &Value,
+    ) -> Option<UnifiedEvent> {
+        let group = Self::string(data, "group_openid")?;
+        let member =
+            Self::string(data, "member_openid").or_else(|| Self::string(data, "user_openid"))?;
+        let join_request_id = Self::string(data, "join_request_id")?;
+        let native_id = payload
+            .id
+            .clone()
+            .or_else(|| Self::string(data, "event_id"))
+            .unwrap_or_else(|| join_request_id.clone());
+        let mut raw = Self::raw_with_ids(payload, data, &native_id);
+        if let Value::Object(ref mut map) = raw {
+            map.insert("native_group_openid".into(), Value::String(group.clone()));
+            map.insert("native_user_openid".into(), Value::String(member.clone()));
+            map.insert("flag".into(), Value::String(join_request_id));
+            map.insert(
+                "group_id".into(),
+                Value::Number(Self::stable_id("qq-group", &group).into()),
+            );
+            map.insert(
+                "user_id".into(),
+                Value::Number(Self::stable_id("qq-user", &member).into()),
+            );
+        }
+        Some(UnifiedEvent::Request(UnifiedRequest {
+            self_id: self.current_self_id(),
+            request_type: "group".to_owned(),
+            sub_type: "add".to_owned(),
+            raw,
+        }))
+    }
+
     pub fn convert_payload(&self, payload: &GatewayPayload) -> Option<UnifiedEvent> {
-        if payload.t.as_deref() == Some("INTERACTION_CREATE") {
+        if payload.t.as_deref() == Some(EVENT_INTERACTION_CREATE) {
             return self.convert_interaction(payload);
         }
         if payload.op != OP_DISPATCH {
@@ -372,6 +446,15 @@ impl QqAdapter {
                 | EVENT_C2C_MSG_RECEIVE
         ) {
             return self.convert_robot_membership_notice(payload, event_type, data);
+        }
+        if matches!(
+            event_type,
+            EVENT_GROUP_MEMBER_ADD | EVENT_GROUP_MEMBER_REMOVE
+        ) {
+            return self.convert_group_member_notice(payload, event_type, data);
+        }
+        if event_type == EVENT_GROUP_JOIN_REQUEST {
+            return self.convert_group_join_request(payload, data);
         }
         if !matches!(
             event_type,
@@ -440,14 +523,31 @@ impl QqAdapter {
                 }
             }
         }
-        // 解析 GROUP_AT_MESSAGE_CREATE 等事件下发的 `mentions` 数组（被 @ 的其他群成员），去重补齐到段列表。
+        // 解析 GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE 下发的 `mentions` 数组，去重补齐到段列表。
         if let Some(mentions) = data.get("mentions").and_then(Value::as_array) {
             for item in mentions {
-                let Some(mentioned_id) = Self::string(item, "member_openid")
-                    .or_else(|| Self::string(item, "user_openid"))
-                    .or_else(|| Self::string(item, "id"))
-                    .filter(|id| !id.trim().is_empty())
-                else {
+                if Self::string(item, "scope")
+                    .as_deref()
+                    .is_some_and(|scope| scope.eq_ignore_ascii_case("all"))
+                {
+                    if !segments
+                        .iter()
+                        .any(|segment| matches!(segment, UnifiedSegment::AtAll))
+                    {
+                        segments.push(UnifiedSegment::AtAll);
+                    }
+                    continue;
+                }
+                let is_you = item.get("is_you").and_then(Value::as_bool).unwrap_or(false);
+                let mentioned_id = if is_you && !self.app_id.is_empty() {
+                    Some(self.app_id.clone())
+                } else {
+                    Self::string(item, "member_openid")
+                        .or_else(|| Self::string(item, "user_openid"))
+                        .or_else(|| Self::string(item, "id"))
+                        .filter(|id| !id.trim().is_empty())
+                };
+                let Some(mentioned_id) = mentioned_id else {
                     continue;
                 };
                 let already_present = segments.iter().any(|segment| {
@@ -490,14 +590,7 @@ impl QqAdapter {
                 })
             })
             .unwrap_or_default();
-        let user_id = Self::stable_id(
-            if is_group {
-                "qq-group-user"
-            } else {
-                "qq-c2c-user"
-            },
-            &native_user,
-        );
+        let user_id = Self::stable_id("qq-user", &native_user);
         let group_numeric_id = group_id
             .as_deref()
             .map(|group| Self::stable_id("qq-group", group));
@@ -555,6 +648,10 @@ impl PlatformAdapter for QqAdapter {
             send_image: true,
             send_voice: true,
             send_video: true,
+            group_ban: true,
+            group_kick: true,
+            handle_request: true,
+            custom_action: true,
             ..Default::default()
         }
     }
@@ -639,7 +736,8 @@ fn json_target(key: &str, value: i64) -> Value {
     Value::Object(object)
 }
 
-/// 将 QQ 官方消息正文里的 `<@ID>`、`<@!ID>`、`<@everyone>` 拆分为交错的文本与提及段，
+/// 将 QQ 官方消息正文里的 `<@ID>`、`<@!ID>`、`<@all>`、`<@everyone>`、
+/// `<qqbot-at-user id="ID" />` 与 `<qqbot-at-everyone />` 拆分为交错的文本与提及段，
 /// 不误伤 `<faceType=6,...>` 这类 QQ 官方表情标签。
 fn parse_content_segments(content: &str) -> Vec<UnifiedSegment> {
     if content.is_empty() {
@@ -649,34 +747,82 @@ fn parse_content_segments(content: &str) -> Vec<UnifiedSegment> {
     let mut cursor = 0;
     let mut scan = 0;
 
-    while let Some(rel) = content[scan..].find("<@") {
-        let start = scan + rel;
-        let Some(close_rel) = content[start + 2..].find('>') else {
+    while scan < content.len() {
+        let Some(rel) = content[scan..].find('<') else {
             break;
         };
-        let end = start + 2 + close_rel + 1;
-        let raw_target = &content[start + 2..end - 1];
-        let target = raw_target.strip_prefix('!').unwrap_or(raw_target);
+        let start = scan + rel;
+        let rest = &content[start..];
 
-        if is_valid_qq_mention_target(target) {
-            if start > cursor {
-                segments.push(UnifiedSegment::Text {
-                    text: content[cursor..start].to_string(),
-                });
+        if let Some(after_at) = rest.strip_prefix("<@") {
+            let Some(close_rel) = after_at.find('>') else {
+                break;
+            };
+            let end = start + 2 + close_rel + 1;
+            let raw_target = &after_at[..close_rel];
+            let target = raw_target.strip_prefix('!').unwrap_or(raw_target);
+            if is_valid_qq_mention_target(target) {
+                if start > cursor {
+                    segments.push(UnifiedSegment::Text {
+                        text: content[cursor..start].to_string(),
+                    });
+                }
+                if raw_target.eq_ignore_ascii_case("everyone")
+                    || raw_target.eq_ignore_ascii_case("all")
+                {
+                    segments.push(UnifiedSegment::AtAll);
+                } else {
+                    segments.push(UnifiedSegment::AtUser {
+                        user_id: target.to_string(),
+                    });
+                }
+                cursor = end;
+                scan = end;
+                continue;
             }
-            if raw_target.eq_ignore_ascii_case("everyone") || raw_target.eq_ignore_ascii_case("all")
-            {
+        } else if let Some(after_tag) = rest.strip_prefix("<qqbot-at-everyone")
+            && let Some(close_rel) = after_tag.find('>')
+        {
+            let inner = after_tag[..close_rel].trim();
+            if inner.is_empty() || inner == "/" {
+                let end = start + "<qqbot-at-everyone".len() + close_rel + 1;
+                if start > cursor {
+                    segments.push(UnifiedSegment::Text {
+                        text: content[cursor..start].to_string(),
+                    });
+                }
                 segments.push(UnifiedSegment::AtAll);
-            } else {
-                segments.push(UnifiedSegment::AtUser {
-                    user_id: target.to_string(),
-                });
+                cursor = end;
+                scan = end;
+                continue;
             }
-            cursor = end;
-            scan = end;
-        } else {
-            scan = start + 2;
+        } else if let Some(after_tag) = rest.strip_prefix("<qqbot-at-user")
+            && let Some(close_rel) = after_tag.find('>')
+        {
+            let inner = &after_tag[..close_rel];
+            if let Some(id_pos) = inner.find("id=\"") {
+                let id_tail = &inner[id_pos + 4..];
+                if let Some(quote_end) = id_tail.find('"') {
+                    let target = &id_tail[..quote_end];
+                    if is_valid_qq_mention_target(target) {
+                        let end = start + "<qqbot-at-user".len() + close_rel + 1;
+                        if start > cursor {
+                            segments.push(UnifiedSegment::Text {
+                                text: content[cursor..start].to_string(),
+                            });
+                        }
+                        segments.push(UnifiedSegment::AtUser {
+                            user_id: target.to_string(),
+                        });
+                        cursor = end;
+                        scan = end;
+                        continue;
+                    }
+                }
+            }
         }
+
+        scan = start + 1;
     }
 
     if cursor < content.len() {
@@ -874,10 +1020,14 @@ mod tests {
     }
 
     #[test]
-    fn isolates_group_and_c2c_ids() {
+    fn unifies_group_and_c2c_user_ids_while_separating_groups() {
+        assert_eq!(
+            QqAdapter::stable_id("qq-user", "same"),
+            QqAdapter::stable_id("qq-user", "same")
+        );
         assert_ne!(
-            QqAdapter::stable_id("qq-group-user", "same"),
-            QqAdapter::stable_id("qq-c2c-user", "same")
+            QqAdapter::stable_id("qq-user", "same"),
+            QqAdapter::stable_id("qq-group", "same")
         );
         assert!(QqAdapter::stable_id("scope", "id") > 0);
     }
@@ -953,7 +1103,7 @@ mod tests {
                 .unwrap()
                 .namespace()
                 .map(|ns| ns.as_str()),
-            Some("app-1/groups/group-open-1")
+            Some("app-1")
         );
         assert_eq!(domain.target.as_ref(), Some(&bot.account_id));
         assert!(matches!(
@@ -1252,5 +1402,131 @@ mod tests {
                 Some(ConversationRef::Direct { .. })
             ));
         }
+    }
+
+    #[test]
+    fn maps_group_member_events_and_join_requests_with_app_scoped_identities() {
+        use nuono_app::platform::normalization::{
+            BotIdentity, ConversationRef, IdentityKind, IdentityRef, IdentityScheme, NoticeKind,
+            Platform, Utc,
+        };
+
+        let adapter = QqAdapter::new("app-1", "secret").with_self_id(7);
+        let bot = BotIdentity::new(
+            "qq-inst",
+            IdentityRef::new(
+                Platform::QqOfficial,
+                IdentityKind::Bot,
+                IdentityScheme::AppId,
+                "app-1",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let now = Utc::now();
+
+        let add = adapter
+            .convert_payload(&payload(
+                "GROUP_MEMBER_ADD",
+                json!({
+                    "timestamp": 1784276757,
+                    "group_openid": "group-open-1",
+                    "member_openid": "member-open-1"
+                }),
+            ))
+            .expect("group member add");
+        let domain = crate::normalization::normalize_event(&bot, &add, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::MemberJoined));
+        assert_eq!(
+            domain.target.as_ref().unwrap().value().as_str(),
+            "member-open-1"
+        );
+        assert_eq!(
+            domain
+                .target
+                .as_ref()
+                .unwrap()
+                .namespace()
+                .map(|ns| ns.as_str()),
+            Some("app-1")
+        );
+        assert!(matches!(
+            domain.conversation,
+            Some(ConversationRef::Group { ref group }) if group.value().as_str() == "group-open-1"
+        ));
+
+        let remove = adapter
+            .convert_payload(&payload(
+                "GROUP_MEMBER_REMOVE",
+                json!({
+                    "timestamp": 1784276759,
+                    "group_openid": "group-open-1",
+                    "member_openid": "member-open-1",
+                    "user_openid": "member-open-1"
+                }),
+            ))
+            .expect("group member remove");
+        let domain = crate::normalization::normalize_event(&bot, &remove, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::MemberLeft));
+        assert_eq!(
+            domain.target.as_ref().unwrap().value().as_str(),
+            "member-open-1"
+        );
+
+        let join_req = adapter
+            .convert_payload(&payload(
+                "GROUP_JOIN_REQUEST",
+                json!({
+                    "group_openid": "group-open-1",
+                    "join_request_id": "req-token-123",
+                    "member_openid": "applicant-1",
+                    "username": "新人",
+                    "apply_source": "self_apply"
+                }),
+            ))
+            .expect("group join request");
+        let UnifiedEvent::Request(request) = join_req else {
+            panic!("expected request event");
+        };
+        assert_eq!(request.request_type, "group");
+        assert_eq!(request.sub_type, "add");
+        assert_eq!(request.raw["flag"], "req-token-123");
+        assert_eq!(request.raw["native_group_openid"], "group-open-1");
+        assert_eq!(request.raw["native_user_openid"], "applicant-1");
+    }
+
+    #[test]
+    fn parses_qqbot_at_tags_and_mention_scope_fields() {
+        let adapter = QqAdapter::new("102030", "secret");
+        let event = adapter
+            .convert_payload(&payload(
+                "GROUP_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-v2-tags",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a", "member_role": "admin"},
+                    "content": "<qqbot-at-user id=\"MEMBER_X\" /> 你好 <qqbot-at-everyone />",
+                    "mentions": [
+                        {"id": "bot-opaque", "is_you": true, "scope": "single"},
+                        {"scope": "all"}
+                    ]
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(message) = event else {
+            panic!("message")
+        };
+        assert_eq!(message.sender.role.as_deref(), Some("admin"));
+        assert_eq!(
+            segment_summary(&message.segments),
+            vec![
+                ("at", "MEMBER_X".into()),
+                ("text", " 你好 ".into()),
+                ("at_all", String::new()),
+                ("at", "102030".into()),
+            ]
+        );
     }
 }

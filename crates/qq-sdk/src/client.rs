@@ -180,7 +180,12 @@ impl QqClient {
         format!("{}{}", self.config.base_url, path)
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Response> {
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Response> {
         const MAX_ATTEMPTS: usize = 3;
         let mut refreshed_after_unauthorized = false;
 
@@ -228,7 +233,7 @@ impl QqClient {
         )))
     }
 
-    async fn request_json<T: DeserializeOwned>(
+    pub(crate) async fn request_json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -241,6 +246,34 @@ impl QqClient {
             .text()
             .await
             .map_err(|error| Error::transport(format!("read {path} response"), error))?;
+        if serde_json::from_str::<ApiErrorBody>(&text)
+            .ok()
+            .and_then(|body| body.effective_code())
+            .is_some_and(|code| code != 0)
+        {
+            return Err(api_error(path, status, retry_after, text).into());
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| Error::protocol(format!("parse {path} response"), error))
+    }
+
+    /// 发起请求并解析 JSON 响应；若接口按约定返回空响应体则归一化为空对象 `{}`。
+    pub(crate) async fn request_value(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let response = self.request(method, path, body).await?;
+        let status = response.status();
+        let retry_after = retry_after(&response);
+        let text = response
+            .text()
+            .await
+            .map_err(|error| Error::transport(format!("read {path} response"), error))?;
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
         if serde_json::from_str::<ApiErrorBody>(&text)
             .ok()
             .and_then(|body| body.effective_code())

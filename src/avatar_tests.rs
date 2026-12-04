@@ -69,41 +69,40 @@ fn server(status: &str, headers: &str, body: &[u8]) -> (Url, JoinHandle<String>)
 }
 
 #[tokio::test]
-async fn legacy_discovery_preserves_group_and_c2c_native_identity_without_hint() {
+async fn legacy_discovery_preserves_app_scoped_native_identity_without_hint() {
     let png = STANDARD.decode(PNG).unwrap();
-    for namespace in ["app-A", "app-A/groups/group-A", "app-A/groups/group-B"] {
-        let request = request(namespace);
-        let source = validated_source(&request, "app-A").unwrap();
-        assert_eq!(
-            source.as_str(),
-            "https://q.qlogo.cn/qqapp/app-A/member-A/640"
-        );
-        assert_eq!(request.identity.namespace().unwrap().as_str(), namespace);
-        let (mut local, task) = server(
-            "200 OK",
-            &format!("Content-Length: {}\r\n", png.len()),
-            &png,
-        );
-        local.set_path(source.path());
-        let result = download(local, request.max_bytes).await.unwrap();
-        match result {
-            UserAvatarResponse::Available { base64, version } => {
-                assert_eq!(STANDARD.decode(base64).unwrap(), png);
-                assert_eq!(
-                    version.as_deref(),
-                    Some("d4319d0e09098dcfe00710d154cdd7c679e751aa7407abcc91bf3529f295e0c2")
-                );
-            }
-            _ => panic!("expected available avatar"),
-        }
-        let wire = task.join().unwrap();
-        assert!(wire.starts_with("GET /qqapp/app-A/member-A/640 HTTP/1.1"));
-        assert!(!wire.to_ascii_lowercase().contains("authorization:"));
-    }
-    let mut request = request("app-A");
-    request.size = 80;
+    let request = request("app-A");
+    let source = validated_source(&request, "app-A").unwrap();
     assert_eq!(
-        validated_source(&request, "app-A").unwrap().path(),
+        source.as_str(),
+        "https://q.qlogo.cn/qqapp/app-A/member-A/640"
+    );
+    assert_eq!(request.identity.namespace().unwrap().as_str(), "app-A");
+    let (mut local, task) = server(
+        "200 OK",
+        &format!("Content-Length: {}\r\n", png.len()),
+        &png,
+    );
+    local.set_path(source.path());
+    let result = download(local, request.max_bytes).await.unwrap();
+    match result {
+        UserAvatarResponse::Available { base64, version } => {
+            assert_eq!(STANDARD.decode(base64).unwrap(), png);
+            assert_eq!(
+                version.as_deref(),
+                Some("d4319d0e09098dcfe00710d154cdd7c679e751aa7407abcc91bf3529f295e0c2")
+            );
+        }
+        _ => panic!("expected available avatar"),
+    }
+    let wire = task.join().unwrap();
+    assert!(wire.starts_with("GET /qqapp/app-A/member-A/640 HTTP/1.1"));
+    assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+
+    let mut small = request;
+    small.size = 80;
+    assert_eq!(
+        validated_source(&small, "app-A").unwrap().path(),
         "/qqapp/app-A/member-A/100"
     );
 }
@@ -124,6 +123,7 @@ async fn action_uses_real_client_app_id_and_rejects_cross_application_or_unknown
     for namespace in [
         "wrong-messenger-app",
         "wrong-messenger-app/groups/group-A",
+        "real-app/groups/group-A",
         "real-app/groups/",
         "real-app/guilds/guild-A",
         "real-app/groups/group-A/nested",
@@ -135,7 +135,7 @@ async fn action_uses_real_client_app_id_and_rejects_cross_application_or_unknown
         assert!(error.contains("作用域"));
         assert!(!error.contains("synthetic-secret"));
     }
-    let mut request = request("real-app/groups/group-A");
+    let mut request = request("real-app");
     request.source_hint = Some("https://q.qlogo.cn/qqapp/wrong-messenger-app/member-A/640".into());
     let error = sink
         .call_action(json!({"action":"read_user_avatar","params":request}))
@@ -147,8 +147,8 @@ async fn action_uses_real_client_app_id_and_rejects_cross_application_or_unknown
 }
 
 #[test]
-fn hints_are_bound_to_exact_app_user_origin_and_full_group_namespace() {
-    let mut valid = request("app-A/groups/group-A");
+fn hints_are_bound_to_exact_app_user_origin_and_app_namespace() {
+    let mut valid = request("app-A");
     valid.source_hint = Some("https://q.qlogo.cn/qqapp/app-A/member-A/100".into());
     assert_eq!(
         validated_source(&valid, "app-A").unwrap().path(),
@@ -185,7 +185,7 @@ fn hints_are_bound_to_exact_app_user_origin_and_full_group_namespace() {
         IdentityKind::User,
         IdentityScheme::Native,
         "member-A",
-        Some("app-A/groups/group-A"),
+        Some("app-A"),
     )
     .unwrap();
     assert!(validated_source(&invalid, "app-A").is_err());

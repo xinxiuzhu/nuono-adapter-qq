@@ -27,12 +27,7 @@ fn validated_source(request: &UserAvatarRequest, app_id: &str) -> Result<Url> {
     request.validate()?;
     let identity = &request.identity;
     let namespace = identity.namespace().map(|value| value.as_str());
-    let namespace_matches = namespace.is_some_and(|namespace| {
-        namespace == app_id
-            || namespace
-                .strip_prefix(app_id)
-                .is_some_and(|tail| tail.strip_prefix("/groups/").is_some_and(native_component))
-    });
+    let namespace_matches = namespace == Some(app_id);
     if identity.platform() != &Platform::QqOfficial
         || identity.scheme() != &IdentityScheme::OpenId
         || !native_component(app_id)

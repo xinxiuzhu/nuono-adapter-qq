@@ -89,6 +89,10 @@ pub struct BotInfo {
     #[serde(default)]
     pub member_nickname: Option<String>,
     #[serde(default)]
+    pub member_role: Option<String>,
+    #[serde(default)]
+    pub union_openid: Option<String>,
+    #[serde(default)]
     pub avatar: Option<String>,
 }
 
@@ -143,6 +147,10 @@ pub struct Author {
     #[serde(default)]
     pub member_nickname: Option<String>,
     #[serde(default)]
+    pub member_role: Option<String>,
+    #[serde(default)]
+    pub union_openid: Option<String>,
+    #[serde(default)]
     pub avatar: Option<String>,
 }
 
@@ -158,6 +166,10 @@ pub struct Attachment {
     pub width: Option<i64>,
     #[serde(default)]
     pub height: Option<i64>,
+    #[serde(default)]
+    pub voice_wav_url: Option<String>,
+    #[serde(default)]
+    pub asr_refer_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +220,10 @@ pub const EVENT_GROUP_ADD_ROBOT: &str = "GROUP_ADD_ROBOT";
 pub const EVENT_GROUP_DEL_ROBOT: &str = "GROUP_DEL_ROBOT";
 pub const EVENT_GROUP_MSG_REJECT: &str = "GROUP_MSG_REJECT";
 pub const EVENT_GROUP_MSG_RECEIVE: &str = "GROUP_MSG_RECEIVE";
+pub const EVENT_GROUP_MEMBER_ADD: &str = "GROUP_MEMBER_ADD";
+pub const EVENT_GROUP_MEMBER_REMOVE: &str = "GROUP_MEMBER_REMOVE";
+pub const EVENT_GROUP_JOIN_REQUEST: &str = "GROUP_JOIN_REQUEST";
+pub const EVENT_INTERACTION_CREATE: &str = "INTERACTION_CREATE";
 pub const EVENT_FRIEND_ADD: &str = "FRIEND_ADD";
 pub const EVENT_FRIEND_DEL: &str = "FRIEND_DEL";
 pub const EVENT_C2C_MSG_REJECT: &str = "C2C_MSG_REJECT";
@@ -246,6 +262,7 @@ impl GatewayPayload {
     }
 }
 
+pub const INTENT_GROUP_MEMBER_EVENT: i64 = 1 << 24;
 pub const INTENT_GROUP_AND_C2C_MESSAGE: i64 = 1 << 25;
 
 #[cfg(test)]

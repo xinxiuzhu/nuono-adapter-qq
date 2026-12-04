@@ -3,6 +3,7 @@
 //! 本 crate 负责 Access Token、OpenAPI、WebSocket Gateway、Webhook 校验和官方协议类型，
 //! 不依赖 Nuono 运行时或 OneBot 协议。
 
+pub mod api_v2;
 pub mod callback;
 pub mod client;
 pub mod error;

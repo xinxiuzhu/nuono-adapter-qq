@@ -84,6 +84,14 @@ pub struct MessageRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_reference: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_wakeup: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_notify: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub msg_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
@@ -92,43 +100,80 @@ pub struct MessageRequest {
 }
 
 impl MessageRequest {
-    pub fn text(content: impl Into<String>) -> Self {
+    fn empty(msg_type: u8) -> Self {
         Self {
-            msg_type: 0,
-            content: Some(content.into()),
+            msg_type,
+            content: None,
             markdown: None,
             keyboard: None,
             media: None,
+            message_reference: None,
+            is_wakeup: None,
+            card: None,
+            input_notify: None,
             msg_id: None,
             event_id: None,
             msg_seq: None,
+        }
+    }
+
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: Some(content.into()),
+            ..Self::empty(0)
         }
     }
 
     pub fn markdown(content: impl Into<String>) -> Self {
         Self {
-            msg_type: 2,
-            content: None,
             markdown: Some(json!({"content": content.into()})),
-            keyboard: None,
-            media: None,
-            msg_id: None,
-            event_id: None,
-            msg_seq: None,
+            ..Self::empty(2)
+        }
+    }
+
+    /// 构造单聊输入中状态提示（`msg_type = 6`）。
+    pub fn input_notify(input_type: u8, input_second: u32) -> Self {
+        Self {
+            input_notify: Some(json!({
+                "input_type": input_type,
+                "input_second": input_second,
+            })),
+            ..Self::empty(6)
         }
     }
 
     pub fn media(file_info: impl Into<String>, content: Option<String>) -> Self {
         Self {
-            msg_type: 7,
             content,
-            markdown: None,
-            keyboard: None,
             media: Some(json!({"file_info": file_info.into()})),
-            msg_id: None,
-            event_id: None,
-            msg_seq: None,
+            ..Self::empty(7)
         }
+    }
+
+    /// 构造图文卡片消息（`msg_type = 8`）。
+    pub fn card(card: Value) -> Self {
+        Self {
+            card: Some(card),
+            ..Self::empty(8)
+        }
+    }
+
+    /// 附加引用消息上下文（传入消息事件 `message_scene.ext` 的 `msg_idx` 或机器人发消息返回的 `ext_info.ref_idx`）。
+    pub fn with_message_reference(mut self, message_id: impl Into<String>) -> Self {
+        self.message_reference = Some(json!({"message_id": message_id.into()}));
+        self
+    }
+
+    /// 附加内嵌键盘（短形式模板 ID 或自定义按钮行）。
+    pub fn with_keyboard(mut self, keyboard: Value) -> Self {
+        self.keyboard = Some(keyboard);
+        self
+    }
+
+    /// 标记单聊 30 天互动召回消息（与 `msg_id`/`event_id` 互斥）。
+    pub fn with_wakeup(mut self, wakeup: bool) -> Self {
+        self.is_wakeup = Some(wakeup);
+        self
     }
 
     pub fn apply_reply(&mut self, reply: &ReplyContext, sequence: u32) {
@@ -334,11 +379,14 @@ fn validate_voice_source(media: &OutgoingMedia) -> crate::Result<()> {
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("");
-    if matches!(extension.to_ascii_lowercase().as_str(), "silk" | "slk") {
+    if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "silk" | "slk" | "mp3" | "wav" | "ogg"
+    ) {
         Ok(())
     } else {
         Err(crate::Error::Validation(
-            "QQ voice messages require a .silk or .slk source".into(),
+            "QQ 语音消息仅支持 .silk/.slk/.mp3/.wav/.ogg 格式".into(),
         ))
     }
 }

@@ -73,13 +73,12 @@ pub fn normalize_event(
                     ],
                 )
                 .ok_or(missing("actor"))?;
-                let actor_namespace = format!("{app_id}/groups/{group_id}");
                 let actor = identity(
                     Platform::QqOfficial,
                     IdentityKind::User,
                     IdentityScheme::OpenId,
                     actor_id,
-                    Some(actor_namespace),
+                    Some(app_id.clone()),
                 )?;
                 let group = identity(
                     Platform::QqOfficial,
@@ -122,7 +121,7 @@ pub fn normalize_event(
                             IdentityKind::User,
                             IdentityScheme::OpenId,
                             actor_id,
-                            Some(format!("{app_id}/groups/{group_id}")),
+                            Some(app_id.clone()),
                         )
                     })
                     .transpose()?;
@@ -155,6 +154,30 @@ pub fn normalize_event(
 
             let target = match notice.kind {
                 NoticeKind::BotJoined | NoticeKind::BotLeft => Some(bot.account_id.clone()),
+                NoticeKind::MemberJoined | NoticeKind::MemberLeft => notice
+                    .target_id
+                    .as_deref()
+                    .and_then(non_sentinel)
+                    .or_else(|| {
+                        first_string(
+                            &notice.raw,
+                            &[
+                                &["member_openid"],
+                                &["user_openid"],
+                                &["native_user_openid"],
+                            ],
+                        )
+                    })
+                    .map(|member_id| {
+                        identity(
+                            Platform::QqOfficial,
+                            IdentityKind::User,
+                            IdentityScheme::OpenId,
+                            member_id,
+                            Some(app_id.clone()),
+                        )
+                    })
+                    .transpose()?,
                 _ => None,
             };
 

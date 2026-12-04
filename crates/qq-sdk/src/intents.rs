@@ -8,6 +8,7 @@ bitflags! {
         const GUILD_MESSAGES = 1 << 9;
         const GUILD_MESSAGE_REACTIONS = 1 << 10;
         const DIRECT_MESSAGE = 1 << 12;
+        const GROUP_MEMBER_EVENT = 1 << 24;
         const GROUP_AND_C2C_EVENT = 1 << 25;
         const INTERACTION = 1 << 26;
         const MESSAGE_AUDIT = 1 << 27;
@@ -40,7 +41,7 @@ mod tests {
     #[test]
     fn combines_and_validates_intents() {
         assert!(Intents::DEFAULT.contains(Intents::INTERACTION));
-        let intents = Intents::GUILDS | Intents::GROUP_AND_C2C_EVENT;
+        let intents = Intents::GUILDS | Intents::GROUP_MEMBER_EVENT | Intents::GROUP_AND_C2C_EVENT;
         assert_eq!(
             Intents::from_config(intents.config_value()).unwrap(),
             intents

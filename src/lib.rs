@@ -4,6 +4,7 @@
 //! 本 crate 负责 Nuono 事件转换、原生身份归一化、兼容身份映射与出站 action 编码。
 
 pub mod actions;
+mod actions_v2;
 pub mod adapter;
 mod avatar;
 mod interaction;
@@ -12,7 +13,7 @@ mod rich;
 mod rich_images;
 mod text_streams;
 pub use nuono_qq_sdk::{
-    callback, client, error, gateway, intents, material, media, message, stream, types,
+    api_v2, callback, client, error, gateway, intents, material, media, message, stream, types,
 };
 
 pub use actions::QqActionSink;
