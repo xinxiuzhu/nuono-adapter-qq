@@ -488,39 +488,59 @@ impl QqAdapter {
         let content = Self::string(data, "content").unwrap_or_default();
         let self_id = self.current_self_id();
         let self_id_text = (self_id != 0).then(|| self_id.to_string());
+        let canonical_bot_id = if !self.app_id.is_empty() {
+            Some(self.app_id.as_str())
+        } else {
+            self_id_text.as_deref()
+        };
         let mut segments = parse_content_segments(&content);
-        // 将正文里用数字 self_id 表达的 @机器人 统一归并到 app_id，确保与领域事件里的 bot.account_id 一致。
-        if !self.app_id.is_empty()
-            && let Some(numeric_self_id) = self_id_text.as_deref()
+        // 收集 QQ 官方在正文与 mentions 中用来指代当前机器人的全部别名（数字 self_id 与
+        // mentions 里 is_you=true 的 member_openid / user_openid / id），统一归并到 app_id，
+        // 避免按钮触发的 GROUP_MESSAGE_CREATE 在句首残留伪装成普通群员的 @openid 并在句尾重复追加 @机器人。
+        let mut bot_aliases = Vec::new();
+        if let Some(numeric_self_id) = self_id_text.as_deref() {
+            bot_aliases.push(numeric_self_id.to_owned());
+        }
+        if let Some(mentions) = data.get("mentions").and_then(Value::as_array) {
+            for item in mentions {
+                if item.get("is_you").and_then(Value::as_bool).unwrap_or(false) {
+                    for key in ["member_openid", "user_openid", "id"] {
+                        if let Some(alias) = Self::string(item, key)
+                            && !alias.trim().is_empty()
+                            && !bot_aliases.contains(&alias)
+                        {
+                            bot_aliases.push(alias);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bot_id) = canonical_bot_id
+            && !bot_aliases.is_empty()
         {
             for segment in &mut segments {
                 if let UnifiedSegment::AtUser { user_id } = segment
-                    && user_id == numeric_self_id
+                    && bot_aliases.iter().any(|alias| alias == user_id)
                 {
-                    *user_id = self.app_id.clone();
+                    *user_id = bot_id.to_owned();
                 }
             }
         }
         // QQ 官方群 @ 机器人事件（GROUP_AT_MESSAGE_CREATE）通常会提前剥离正文里的 @机器人，
         // 若段列表中未显式包含指向当前机器人的 AtUser，则在队首补齐，供触发器、Agent 与日志统一识别。
-        if event_type == EVENT_GROUP_AT_MESSAGE_CREATE {
-            let bot_mention_id = if !self.app_id.is_empty() {
-                Some(self.app_id.as_str())
-            } else {
-                self_id_text.as_deref()
-            };
-            if let Some(bot_id) = bot_mention_id {
-                let already_mentions_bot = segments.iter().any(|segment| {
-                    matches!(segment, UnifiedSegment::AtUser { user_id } if user_id == bot_id)
-                });
-                if !already_mentions_bot {
-                    segments.insert(
-                        0,
-                        UnifiedSegment::AtUser {
-                            user_id: bot_id.to_string(),
-                        },
-                    );
-                }
+        if event_type == EVENT_GROUP_AT_MESSAGE_CREATE
+            && let Some(bot_id) = canonical_bot_id
+        {
+            let already_mentions_bot = segments.iter().any(|segment| {
+                matches!(segment, UnifiedSegment::AtUser { user_id } if user_id == bot_id)
+            });
+            if !already_mentions_bot {
+                segments.insert(
+                    0,
+                    UnifiedSegment::AtUser {
+                        user_id: bot_id.to_string(),
+                    },
+                );
             }
         }
         // 解析 GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE 下发的 `mentions` 数组，去重补齐到段列表。
@@ -1526,6 +1546,40 @@ mod tests {
                 ("text", " 你好 ".into()),
                 ("at_all", String::new()),
                 ("at", "102030".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_button_at_bot_member_openid_without_duplicate_tail_mention() {
+        let adapter = QqAdapter::new("102030", "secret");
+        let event = adapter
+            .convert_payload(&payload(
+                "GROUP_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-button-at",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "<@!7BDBDEFE9B64FF9B4F3D4A8200C97B8F> 取消订阅up97075349",
+                    "mentions": [
+                        {
+                            "id": "7BDBDEFE9B64FF9B4F3D4A8200C97B8F",
+                            "member_openid": "7BDBDEFE9B64FF9B4F3D4A8200C97B8F",
+                            "is_you": true,
+                            "scope": "single"
+                        }
+                    ]
+                }),
+            ))
+            .expect("message");
+        let UnifiedEvent::Message(message) = event else {
+            panic!("message")
+        };
+        assert_eq!(
+            segment_summary(&message.segments),
+            vec![
+                ("at", "102030".into()),
+                ("text", " 取消订阅up97075349".into()),
             ]
         );
     }
