@@ -162,11 +162,27 @@ impl QqActionSink {
     }
 
     fn reply_sender_id(params: &Value) -> Option<String> {
-        Self::string_id(params.get("openid")).or_else(|| {
-            params
-                .get("reply_context")
-                .and_then(|ctx| Self::string_id(ctx.get("openid")))
-        })
+        Self::string_id(params.get("openid"))
+            .or_else(|| {
+                params
+                    .get("reply_context")
+                    .and_then(|ctx| Self::string_id(ctx.get("openid")))
+            })
+            .or_else(|| Self::string_id(params.get("user_id")))
+            .or_else(|| {
+                params
+                    .get("reply_context")
+                    .and_then(|ctx| Self::string_id(ctx.get("user_id")))
+            })
+    }
+
+    fn format_mention_tag(data: &Value) -> NuonoResult<String> {
+        if Self::is_mention_all(data) {
+            return Ok("<qqbot-at-everyone />".to_string());
+        }
+        let value = nuono_app::platform::outbound::mention_user_id(data)
+            .ok_or_else(|| NuonoError::MessageFormat("QQ 用户标签缺少原生身份".into()))?;
+        Ok(format!("<qqbot-at-user id=\"{value}\" />"))
     }
 
     /// 将与 Markdown 混排的 `at`/`mention` 消息段转换为官 Q 标准 Markdown 提及标签，避免被富消息解析器拦截。
@@ -185,15 +201,7 @@ impl QqActionSink {
             let kind = seg.get("type").and_then(Value::as_str).unwrap_or("");
             let data = seg.get("data").unwrap_or(&Value::Null);
             if matches!(kind, "at" | "mention") {
-                let tag = if Self::is_mention_all(data) {
-                    "<qqbot-at-everyone />".to_string()
-                } else {
-                    let value =
-                        nuono_app::platform::outbound::mention_user_id(data).ok_or_else(|| {
-                            NuonoError::MessageFormat("QQ 用户标签缺少原生身份".into())
-                        })?;
-                    format!("<qqbot-at-user id=\"{value}\" />")
-                };
+                let tag = Self::format_mention_tag(data)?;
                 rewritten.push(json!({"type": "markdown", "data": {"content": tag}}));
             } else {
                 rewritten.push(seg.clone());
@@ -202,16 +210,32 @@ impl QqActionSink {
         Ok(Value::Array(rewritten))
     }
 
-    /// 将纯文本片段转义为安全 Markdown 正文，避免普通文本在自动升级为 Markdown 提及时被误解析为格式语法。
-    fn escape_markdown_plain_text(text: &str) -> String {
-        let mut escaped = String::with_capacity(text.len());
-        for ch in text.chars() {
-            if matches!(ch, '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '<' | '>') {
-                escaped.push('\\');
-            }
-            escaped.push(ch);
+    /// 清理自动升级为官 Q Markdown 提及消息时的纯文本片段。
+    ///
+    /// 官 Q 的自定义 Markdown 渲染器不会像 CommonMark 那样剥离 `\[`、`\]`、`\_` 等反斜杠转义，
+    /// 直接加反斜杠会把 `[鸣潮]` 原样显示为 `\[鸣潮\]`。因此保留普通标点原样输出，仅在普通文本
+    /// 出现 `<qqbot-` 时插入零宽字符断开控制标签匹配（视觉无感，且防止伪造官方交互/提及标签）。
+    fn sanitize_markdown_plain_text(text: &str) -> String {
+        if !text.as_bytes().contains(&b'<') {
+            return text.to_owned();
         }
-        escaped
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(pos) = rest.find('<') {
+            out.push_str(&rest[..pos]);
+            let tail = &rest[pos..];
+            if tail
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<qqbot-"))
+            {
+                out.push_str("<\u{200B}");
+            } else {
+                out.push('<');
+            }
+            rest = &tail[1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     fn extract_message_reference(params: &Value, message: &Value) -> Option<String> {
@@ -259,7 +283,7 @@ impl QqActionSink {
                 let mut text = String::new();
                 let mut markdown = String::new();
                 let mut media = Vec::new();
-                let mut has_explicit_user_mention = false;
+                let mut needs_markdown_mention = false;
                 let mut skipped_sender_mention: Option<String> = None;
                 let mut trim_next_leading_space = false;
                 for segment in segments {
@@ -273,14 +297,15 @@ impl QqActionSink {
                                     trim_next_leading_space = false;
                                 }
                                 text.push_str(chunk);
-                                markdown.push_str(&Self::escape_markdown_plain_text(chunk));
+                                markdown.push_str(&Self::sanitize_markdown_plain_text(chunk));
                             }
                         }
                         "at" | "mention" => {
                             trim_next_leading_space = false;
                             if Self::is_mention_all(data) {
-                                text.push_str("<qqbot-at-everyone /> ");
-                                markdown.push_str("<qqbot-at-everyone /> ");
+                                needs_markdown_mention = true;
+                                text.push_str("<qqbot-at-everyone />");
+                                markdown.push_str("<qqbot-at-everyone />");
                                 continue;
                             }
                             let value = nuono_app::platform::outbound::mention_user_id(data)
@@ -288,15 +313,15 @@ impl QqActionSink {
                                     NuonoError::MessageFormat("QQ 用户标签缺少原生身份".into())
                                 })?;
                             // 官 Q 群聊被动回复（带 `msg_id`）会由平台自动在消息头 @ 原发信人；
-                            // 若插件再次传入针对同一发信人的 At 段，此处去重省略，避免暴露明文 OpenID 或出现重复 @。
+                            // 若插件再次传入针对同一发信人的 At 段，此处去重省略，避免重复 @ 且保持纯文本发送。
                             if is_group_passive_reply
                                 && reply_sender_id.is_some_and(|sender| sender == value)
                             {
                                 skipped_sender_mention = Some(value);
                                 trim_next_leading_space = true;
                             } else {
-                                has_explicit_user_mention = true;
-                                let tag = format!("<qqbot-at-user id=\"{value}\" /> ");
+                                needs_markdown_mention = true;
+                                let tag = format!("<qqbot-at-user id=\"{value}\" />");
                                 text.push_str(&tag);
                                 markdown.push_str(&tag);
                             }
@@ -337,13 +362,13 @@ impl QqActionSink {
                     && media.is_empty()
                     && let Some(sender) = skipped_sender_mention
                 {
-                    has_explicit_user_mention = true;
+                    needs_markdown_mention = true;
                     let tag = format!("<qqbot-at-user id=\"{sender}\" />");
                     text.push_str(&tag);
                     markdown.push_str(&tag);
                 }
                 let markdown_mention_body =
-                    (has_explicit_user_mention && media.is_empty()).then_some(markdown);
+                    (needs_markdown_mention && media.is_empty()).then_some(markdown);
                 Ok((
                     OutgoingMessage {
                         text,
@@ -780,7 +805,7 @@ mod tests {
             {"type": "image", "data": {"file": "https://example/image.png"}}
         ]);
         let outgoing = QqActionSink::parse_message(&message).expect("message");
-        assert_eq!(outgoing.text, "hello <qqbot-at-user id=\"user-openid\" /> ");
+        assert_eq!(outgoing.text, "hello <qqbot-at-user id=\"user-openid\" />");
         assert_eq!(outgoing.media.len(), 1);
         assert_eq!(outgoing.media[0].media_type, MediaType::Image);
         assert_eq!(outgoing.media[0].source, "https://example/image.png");
@@ -790,16 +815,13 @@ mod tests {
     fn mentions_encode_official_v2_tags_and_deduplicate_passive_reply_sender() {
         // 使用官 Q API v2 最新标准标签 <qqbot-at-user> / <qqbot-at-everyone />，不再输出已弃用的 <@!id> / @everyone。
         for (id, label) in [
-            (json!("00123"), "<qqbot-at-user id=\"00123\" /> "),
-            (
-                json!("user-openid"),
-                "<qqbot-at-user id=\"user-openid\" /> ",
-            ),
+            (json!("00123"), "<qqbot-at-user id=\"00123\" />"),
+            (json!("user-openid"), "<qqbot-at-user id=\"user-openid\" />"),
             (
                 json!(18446744073709551615_u64),
-                "<qqbot-at-user id=\"18446744073709551615\" /> ",
+                "<qqbot-at-user id=\"18446744073709551615\" />",
             ),
-            (json!("all"), "<qqbot-at-everyone /> "),
+            (json!("all"), "<qqbot-at-everyone />"),
         ] {
             let outgoing =
                 QqActionSink::parse_message(&json!([{"type":"at","data":{"qq":id}}])).unwrap();
@@ -821,29 +843,47 @@ mod tests {
         assert_eq!(deduped.text, "你好呀！");
         assert!(md_body.is_none());
 
-        // 群聊中 @ 其他成员自动生成转义后的 Markdown 文本，使官 Q 正确渲染蓝色 @ 提及标签。
+        // 群聊中 @ 其他成员自动生成 Markdown 文本，使官 Q 正确渲染 @ 提及标签（不额外插入多余空格）。
         let (other_at, md_body) =
             QqActionSink::parse_message_with_context(&reply_msg, true, Some("ANOTHER_OPENID"))
                 .unwrap();
         assert_eq!(
             other_at.text,
-            "<qqbot-at-user id=\"789BBEAE7C5853743BEDC07EEFF3B37E\" />  你好呀！"
+            "<qqbot-at-user id=\"789BBEAE7C5853743BEDC07EEFF3B37E\" /> 你好呀！"
         );
         assert_eq!(
             md_body.as_deref(),
-            Some("<qqbot-at-user id=\"789BBEAE7C5853743BEDC07EEFF3B37E\" />  你好呀！")
+            Some("<qqbot-at-user id=\"789BBEAE7C5853743BEDC07EEFF3B37E\" /> 你好呀！")
         );
 
-        // 普通文本中的 Markdown 特殊字符会被转义，避免误触加粗或链接格式。
-        let escaped_msg = json!([
-            {"type": "at", "data": {"qq": "MEMBER_B"}},
-            {"type": "text", "data": {"text": " *test_1* [link]"}}
+        // @全体成员 同样需要升级为 Markdown 消息，官 Q 才会渲染 `<qqbot-at-everyone />`。
+        let at_all = json!([
+            {"type": "at", "data": {"qq": "all"}},
+            {"type": "text", "data": {"text": " [公告] 今晚维护"}}
         ]);
-        let (_, md_escaped) =
-            QqActionSink::parse_message_with_context(&escaped_msg, false, None).unwrap();
+        let (_, md_all) = QqActionSink::parse_message_with_context(&at_all, false, None).unwrap();
         assert_eq!(
-            md_escaped.as_deref(),
-            Some("<qqbot-at-user id=\"MEMBER_B\" />  \\*test\\_1\\* \\[link\\]")
+            md_all.as_deref(),
+            Some("<qqbot-at-everyone /> [公告] 今晚维护")
+        );
+
+        // reply_sender_id 同时识别 openid 与跨平台标准 user_id，避免群被动回复原发信人时误升级 Markdown。
+        assert_eq!(
+            QqActionSink::reply_sender_id(&json!({"user_id": "SENDER_OPENID"})).as_deref(),
+            Some("SENDER_OPENID")
+        );
+
+        // 普通文本中的方括号、下划线等标点保持原样（官 Q Markdown 不会剥离 `\[` 反斜杠），
+        // 仅在出现 `<qqbot-` 前缀时插入零宽字符断开控制标签匹配。
+        let plain_msg = json!([
+            {"type": "at", "data": {"qq": "MEMBER_B"}},
+            {"type": "text", "data": {"text": " [鸣潮] test_1 <qqbot-at-everyone />"}}
+        ]);
+        let (_, md_plain) =
+            QqActionSink::parse_message_with_context(&plain_msg, false, None).unwrap();
+        assert_eq!(
+            md_plain.as_deref(),
+            Some("<qqbot-at-user id=\"MEMBER_B\" /> [鸣潮] test_1 <\u{200B}qqbot-at-everyone />")
         );
 
         // 引用消息 REFIDX 索引提取
