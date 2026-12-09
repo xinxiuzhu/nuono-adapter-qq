@@ -151,6 +151,91 @@ impl QqAdapter {
         }
     }
 
+    /// 提取 QQ 官方结构化卡片（`ark_data` 及非引用消息元素内的 `ark_data`）为统一 `json` 消息段，
+    /// 供链接解析插件等下游能力通过标准 `json` 段读取卡片字段。
+    fn extract_ark_segments(data: &Value, segments: &mut Vec<UnifiedSegment>) {
+        let message_type = data.get("message_type").and_then(Value::as_i64);
+        let is_reply = message_type == Some(103);
+        let mut raw_cards: Vec<&Value> = Vec::new();
+        if let Some(ark) = data.get("ark_data").filter(|value| !value.is_null()) {
+            raw_cards.push(ark);
+        } else if message_type == Some(3)
+            && let Some(ark) = data.get("ark").filter(|value| !value.is_null())
+        {
+            raw_cards.push(ark);
+        }
+        if !is_reply
+            && let Some(elements) = data.get("msg_elements")
+        {
+            Self::collect_element_arks(elements, &mut raw_cards, 0);
+        }
+
+        if message_type == Some(3) || !raw_cards.is_empty() {
+            let top_keys: Vec<&str> = data
+                .as_object()
+                .map(|map| map.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let first = raw_cards.first().copied();
+            let ark_type = first
+                .and_then(|card| card.get("ark_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ark_name = first
+                .and_then(|card| card.get("ark_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let field_keys: Vec<&str> = first
+                .and_then(|card| card.get("fields"))
+                .and_then(Value::as_object)
+                .map(|map| map.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            tracing::debug!(
+                message_type = ?message_type,
+                card_count = raw_cards.len(),
+                ark_type,
+                ark_name,
+                ?top_keys,
+                ?field_keys,
+                "收到 QQ 官方结构化卡片消息"
+            );
+        }
+
+        for card in raw_cards {
+            let normalized = match card {
+                Value::String(raw) => serde_json::from_str::<Value>(raw)
+                    .unwrap_or_else(|_| serde_json::json!({ "data": raw })),
+                other => other.clone(),
+            };
+            segments.push(UnifiedSegment::Custom {
+                type_name: "json".to_owned(),
+                data: normalized,
+            });
+        }
+    }
+
+    fn collect_element_arks<'a>(value: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let elements = match value {
+            Value::Array(items) => items.as_slice(),
+            Value::Object(_) => std::slice::from_ref(value),
+            _ => return,
+        };
+        for element in elements {
+            if let Some(ark) = element.get("ark_data").filter(|v| !v.is_null()) {
+                out.push(ark);
+            } else if element.get("message_type").and_then(Value::as_i64) == Some(3)
+                && let Some(ark) = element.get("ark").filter(|v| !v.is_null())
+            {
+                out.push(ark);
+            }
+            if let Some(nested) = element.get("msg_elements") {
+                Self::collect_element_arks(nested, out, depth + 1);
+            }
+        }
+    }
+
     /// 解析 QQ 官方入站引用消息（`message_type == 103`、`message_scene.ext` 中的 `ref_msg_idx`、
     /// `message_reference` 与 `msg_elements`），构造统一 `UnifiedSegment::Reply` 快照段。
     fn extract_reply_segment(data: &Value) -> Option<UnifiedSegment> {
@@ -243,6 +328,25 @@ impl QqAdapter {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
                     texts.push(trimmed.to_owned());
+                }
+            }
+            if let Some(ark) = element.get("ark_data") {
+                if let Some(jump_url) = ark
+                    .get("fields")
+                    .and_then(|fields| {
+                        ["jump_url", "jumpUrl", "qqdocurl", "url", "link"]
+                            .into_iter()
+                            .find_map(|key| Self::string(fields, key))
+                    })
+                    .filter(|url| !url.trim().is_empty())
+                    && !texts.iter().any(|existing| existing.contains(&jump_url))
+                {
+                    texts.push(jump_url);
+                } else if texts.is_empty()
+                    && let Some(prompt) = Self::string(ark, "prompt")
+                    && !prompt.trim().is_empty()
+                {
+                    texts.push(prompt.trim().to_owned());
                 }
             }
             if let Some(attachments) = element.get("attachments").and_then(Value::as_array) {
@@ -581,6 +685,7 @@ impl QqAdapter {
             }
         }
         Self::attachments(data, &mut segments);
+        Self::extract_ark_segments(data, &mut segments);
         if let Some(reply) = Self::extract_reply_segment(data) {
             segments.insert(0, reply);
         }
@@ -1582,5 +1687,89 @@ mod tests {
                 ("text", " 取消订阅up97075349".into()),
             ]
         );
+    }
+
+    #[test]
+    fn converts_ark_data_into_json_segment_without_touching_quoted_reply_cards() {
+        let adapter = QqAdapter::new("102030", "secret");
+        let card_event = adapter
+            .convert_payload(&payload(
+                "GROUP_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-ark-1",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "",
+                    "message_type": 3,
+                    "ark_data": {
+                        "ark_type": "miniapp",
+                        "ark_name": "小程序",
+                        "prompt": "[QQ小程序]测试视频",
+                        "fields": {
+                            "title": "测试视频",
+                            "jump_url": "https://b23.tv/example123",
+                            "source": "哔哩哔哩"
+                        }
+                    }
+                }),
+            ))
+            .expect("ark card message");
+        let UnifiedEvent::Message(card_message) = card_event else {
+            panic!("expected message");
+        };
+        let json_seg = card_message
+            .segments
+            .iter()
+            .find_map(|seg| match seg {
+                UnifiedSegment::Custom { type_name, data } if type_name == "json" => Some(data),
+                _ => None,
+            })
+            .expect("expected json segment from ark_data");
+        assert_eq!(json_seg["ark_type"], "miniapp");
+        assert_eq!(json_seg["fields"]["jump_url"], "https://b23.tv/example123");
+
+        // 引用消息里嵌套的 ark_data 只能进入 Reply 快照文本，不能提升为当前消息的顶层 json 段。
+        let reply_event = adapter
+            .convert_payload(&payload(
+                "GROUP_MESSAGE_CREATE",
+                json!({
+                    "id": "msg-reply-ark",
+                    "group_openid": "group-a",
+                    "author": {"member_openid": "user-a"},
+                    "content": "url",
+                    "message_type": 103,
+                    "message_reference": {"message_id": "msg-ark-1"},
+                    "msg_elements": [{
+                        "id": "msg-ark-1",
+                        "message_type": 3,
+                        "ark_data": {
+                            "ark_type": "tuwen",
+                            "prompt": "[分享]测试视频",
+                            "fields": {
+                                "jump_url": "https://www.bilibili.com/video/BV1xx411c7mD"
+                            }
+                        }
+                    }]
+                }),
+            ))
+            .expect("reply to ark card");
+        let UnifiedEvent::Message(reply_message) = reply_event else {
+            panic!("expected reply message");
+        };
+        assert!(
+            !reply_message
+                .segments
+                .iter()
+                .any(|seg| matches!(seg, UnifiedSegment::Custom { type_name, .. } if type_name == "json"))
+        );
+        let reply_text = reply_message
+            .segments
+            .iter()
+            .find_map(|seg| match seg {
+                UnifiedSegment::Reply { text, .. } => text.as_deref(),
+                _ => None,
+            })
+            .expect("reply text should carry quoted card jump_url");
+        assert!(reply_text.contains("https://www.bilibili.com/video/BV1xx411c7mD"));
     }
 }
