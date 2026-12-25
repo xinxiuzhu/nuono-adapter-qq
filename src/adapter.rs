@@ -164,9 +164,7 @@ impl QqAdapter {
         {
             raw_cards.push(ark);
         }
-        if !is_reply
-            && let Some(elements) = data.get("msg_elements")
-        {
+        if !is_reply && let Some(elements) = data.get("msg_elements") {
             Self::collect_element_arks(elements, &mut raw_cards, 0);
         }
 
@@ -1756,12 +1754,9 @@ mod tests {
         let UnifiedEvent::Message(reply_message) = reply_event else {
             panic!("expected reply message");
         };
-        assert!(
-            !reply_message
-                .segments
-                .iter()
-                .any(|seg| matches!(seg, UnifiedSegment::Custom { type_name, .. } if type_name == "json"))
-        );
+        assert!(!reply_message.segments.iter().any(
+            |seg| matches!(seg, UnifiedSegment::Custom { type_name, .. } if type_name == "json")
+        ));
         let reply_text = reply_message
             .segments
             .iter()

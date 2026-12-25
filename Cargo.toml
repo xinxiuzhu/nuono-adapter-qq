@@ -16,10 +16,10 @@ rc_buffer = "warn"
 
 [package]
 name = "nuono-adapter-qq"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 authors = ["Nuono Team"]
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "QQ 官方机器人协议适配器，为 Nuono 提供 WebSocket Gateway、HTTPS Webhook、扫码绑定、富媒体与流式回复能力"
 repository = "https://github.com/xinxiuzhu/nuono-adapter-qq"
@@ -62,3 +62,4 @@ incremental = true
 incremental = true
 panic = "unwind"
 strip = "debuginfo"
+trim-paths = "object"
